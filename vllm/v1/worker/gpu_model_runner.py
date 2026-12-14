@@ -84,6 +84,7 @@ from vllm.model_executor.models.interfaces_base import (
     is_pooling_model,
     is_text_generation_model,
 )
+from vllm.model_executor.models.utils import lwd_role_of, lwd_skips_module
 from vllm.model_executor.offloader import (
     create_offloader,
     get_offloader,
@@ -315,6 +316,10 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
                 self._has_fault = has_fault.to("cpu", non_blocking=True)
             self.async_copy_ready_event.record()
 
+    @property
+    def model_runner_output(self) -> ModelRunnerOutput:
+        return self._model_runner_output
+
     def get_output(self) -> ModelRunnerOutput:
         """Copy the device tensors to the host and return a ModelRunnerOutput.
 
@@ -436,6 +441,10 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
                 finished_mask=finished_mask,
             )
             self.async_copy_ready_event.record()
+
+    @property
+    def model_runner_output(self) -> ModelRunnerOutput:
+        return self._model_runner_output
 
     def get_output(self) -> ModelRunnerOutput:
         """Copy the device tensors to the host and return a ModelRunnerOutput.
@@ -6134,7 +6143,19 @@ class GPUModelRunner(
         # Profile with multimodal encoder & encoder cache.
         if self.supports_mm_inputs:
             mm_config = self.model_config.multimodal_config
-            if mm_config is not None and mm_config.skip_mm_profiling:
+            # profile_run is a worker RPC that runs after the model-init
+            # `set_current_vllm_config` context has exited, so the
+            # process-global lwd_role() would read None here; read the role
+            # off the runner's own persistent vllm_config instead.
+            if lwd_skips_module("visual", lwd_role_of(self.vllm_config)):
+                # LWD roles that do not own the vision tower have no encoder to
+                # profile: the edge encodes and ships prompt embeddings. The
+                # encoder cache itself is created unconditionally.
+                logger.info(
+                    "Skipping multimodal encoder profiling: the vision tower "
+                    "belongs to the other LWD role."
+                )
+            elif mm_config is not None and mm_config.skip_mm_profiling:
                 logger.info(
                     "Skipping memory profiling for multimodal encoder and "
                     "encoder cache."

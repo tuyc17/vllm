@@ -136,7 +136,11 @@ from vllm.v1.worker.gpu.lora_utils import (
 )
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
-from vllm.v1.worker.gpu.model_states import init_model_state
+from vllm.v1.worker.gpu.model_states import (
+    init_model_state,
+    resolve_model_state_cls,
+)
+from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.sample.batch_shard import (
@@ -293,9 +297,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.use_aux_hidden_state_outputs = False
         if self.speculative_config is not None:
             if self.is_last_pp_rank:
-                self.speculator = init_speculator(
-                    self.vllm_config, self.device, self.req_states
-                )
+                self.speculator = self.create_speculator()
 
             if self.speculative_config.method in (
                 "eagle3",
@@ -375,6 +377,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             tasks.extend(PoolingRunner.get_supported_tasks(self.model))
         return tuple(tasks)
 
+    def create_speculator(self) -> Any:
+        return init_speculator(self.vllm_config, self.device, self.req_states)
+
+    def resolve_model_state_cls(self, model: nn.Module) -> type[ModelState]:
+        return resolve_model_state_cls(self.vllm_config, model)
+
+    def create_model_state(self) -> ModelState:
+        return init_model_state(
+            self.vllm_config, self.model, self.encoder_cache, self.device
+        )
+
     def load_model(
         self,
         load_dummy_weights: bool = False,
@@ -428,9 +441,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         # Initialize the components that require the model.
-        self.model_state = init_model_state(
-            self.vllm_config, self.model, self.encoder_cache, self.device
-        )
+        self.model_state = self.create_model_state()
 
         self.decode_query_len = (
             self.num_speculative_steps
@@ -1528,6 +1539,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             dcp_local_seq_lens=None,
             num_computed_tokens_np=num_computed_tokens_np,
             prefill_len_np=batch_req_state.prefill_len_np,
+            prompt_len_np=self.req_states.prompt_len.np[idx_mapping_np],
             num_computed_prefill_tokens_np=batch_req_state.num_computed_prefill_tokens_np,
             is_prefilling_np=batch_req_state.is_prefilling_np,
             has_prefill=batch_req_state.has_prefill,
@@ -1612,7 +1624,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logits = logits[:, : self.vocab_size]
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
-            logits = self.model.compute_logits(sample_hidden_states)
+            logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         invalid_drafts = None
         # A diffusion prefill has no logit rows even when a bitmask row

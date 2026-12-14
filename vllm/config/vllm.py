@@ -42,6 +42,11 @@ from .kv_transfer import KVTransferConfig
 from .load import LoadConfig
 from .logging import LoggingConfig
 from .lora import LoRAConfig
+from .lwd import (
+    LwdConfig,
+    log_lwd_config,
+    resolve_lwd_config,
+)
 from .mamba import MambaBackendEnum, MambaConfig
 from .model import ModelConfig
 from .observability import ObservabilityConfig
@@ -422,6 +427,8 @@ class VllmConfig:
     """Additional config for specified platform. Different platforms may
     support different configs. Make sure the configs are valid for the platform
     you are using. Contents must be hashable."""
+    lwd_config: LwdConfig | None = None
+    """Parsed LWD topology, coordination and API metadata; does not enable execution."""
     instance_id: str = ""
     """The ID of the vLLM instance."""
     optimization_level: OptimizationLevel = OptimizationLevel.O2
@@ -1416,6 +1423,22 @@ class VllmConfig:
         # To give each torch profile run a unique instance name.
         self.instance_id = f"{time.time_ns()}"
 
+        # EngineArgs supplies a complete snapshot; direct callers can use raw input.
+        if (
+            isinstance(self.additional_config, dict)
+            and "lwd_config" in self.additional_config
+            and self.lwd_config is None
+        ):
+            self.lwd_config = resolve_lwd_config(self.additional_config)
+        if self.lwd_config is not None:
+            log_lwd_config(logger, self.lwd_config)
+            if self.lwd_config.role == "cloud":
+                # Cloud-side structured output compiles grammars and therefore
+                # needs the tokenizer even though prompt rendering stays on edge.
+                self.model_config.skip_tokenizer_init = False
+                if self.model_config.multimodal_config is not None:
+                    self.model_config.multimodal_config.skip_mm_profiling = True
+                    self.model_config.multimodal_config.mm_encoder_remote = True
         if self.model_config is not None and self.model_config.is_submodel_config:
             # with_hf_config() view: the parent config was already validated,
             # and this view's empty architecture list makes the model-dependent checks
@@ -1447,6 +1470,27 @@ class VllmConfig:
         # Models may have supplied their own DCP defaults above; anything still
         # unset falls back to the stock ones.
         self.parallel_config.set_dcp_defaults()
+        if self.lwd_config is not None:
+            from vllm.distributed.lwd import lwd_check_parallel_config
+
+            lwd_check_parallel_config(self)
+            # Host comm swaps the pool-backed LWD uniproc variant in for
+            # engines that would run native UniProcExecutor (world_size==1,
+            # e.g. the tp=1 edge): the LWD edge's host-blocking comm waits
+            # must overlap the engine thread's scheduling. The tp>1 cloud
+            # keeps its multiproc workers either way; device comm and
+            # non-LWD engines keep the native executor untouched.
+            if (
+                self.lwd_config.topology.is_host_comm
+                and self.parallel_config.distributed_executor_backend == "uni"
+            ):
+                from vllm.v1.lwd_control.control_scheduler.lwd_uniproc_executor import (
+                    LwdHostUniProcExecutor,
+                )
+
+                self.parallel_config.distributed_executor_backend = (
+                    LwdHostUniProcExecutor
+                )
 
         if self.model_config is not None:
             self.model_config.verify_with_parallel_config(self.parallel_config)

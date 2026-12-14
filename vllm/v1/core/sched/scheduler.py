@@ -505,12 +505,11 @@ class Scheduler(SchedulerInterface):
         # to the boundary. A block too wide for one chunk advances sub-block
         # and re-aligns at the next boundary.
         if end < prefill_end:
-            max_prefill_tokens = self.max_num_scheduled_tokens
-            long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
-            if long_prefill_threshold > 0:
-                max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
             aligned_end = end // block_size * block_size
-            if aligned_end > start or block_size <= max_prefill_tokens:
+            # A sub-block chunk keeps private running state and re-aligns at
+            # the next boundary; never clamp it down to zero when the whole
+            # chunk sits inside one Mamba block (aligned_end == start).
+            if aligned_end > start:
                 end = aligned_end
 
         next_block_boundary = (start // block_size + 1) * block_size
@@ -719,6 +718,11 @@ class Scheduler(SchedulerInterface):
                 - request.num_computed_tokens
                 - self.num_sampled_tokens_per_step,
             )
+
+            # Bound LWD prefill to the rows already received for this request.
+            lwd_window_cap = getattr(request, "lwd_window_cap", None)
+            if lwd_window_cap is not None:
+                num_new_tokens = min(num_new_tokens, lwd_window_cap)
 
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
@@ -1147,10 +1151,24 @@ class Scheduler(SchedulerInterface):
                             <= self.max_model_len
                         ):
                             if padded_num_tokens > request_token_budget:
-                                # Prefer to not schedule than schedule un-padded.
-                                break
-                            num_new_tokens = padded_num_tokens
-                            pad_spec_decode = True
+                                lwd_window_cap = getattr(
+                                    request, "lwd_window_cap", None
+                                )
+                                if (
+                                    lwd_window_cap is None
+                                    or lwd_window_cap >= padded_num_tokens
+                                ):
+                                    # Prefer to not schedule than schedule
+                                    # un-padded.
+                                    break
+                                # The LWD prefill window itself cannot hold
+                                # the padded size and cannot grow: fall
+                                # through un-padded (the window clamp below
+                                # keeps the raw size) instead of retrying the
+                                # same 1-row window forever.
+                            else:
+                                num_new_tokens = padded_num_tokens
+                                pad_spec_decode = True
 
                     if 0 < long_prefill_token_threshold < num_new_tokens:
                         num_new_tokens = long_prefill_token_threshold
@@ -1167,6 +1185,17 @@ class Scheduler(SchedulerInterface):
                         break
 
                     num_new_tokens = min(num_new_tokens, request_token_budget)
+
+                    # Clamp after speculative padding so padding cannot exceed
+                    # the received LWD window.
+                    lwd_window_cap = getattr(request, "lwd_window_cap", None)
+                    if lwd_window_cap is not None:
+                        num_new_tokens = min(num_new_tokens, lwd_window_cap)
+                        if (
+                            pad_spec_decode
+                            and num_new_tokens != 1 + self.num_spec_tokens
+                        ):
+                            pad_spec_decode = False
                     assert num_new_tokens > 0
 
                     # Apply Mamba alignment before encoder caps.
@@ -1279,6 +1308,9 @@ class Scheduler(SchedulerInterface):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
+                    # LWD: a failed readmission releases snapshot pins so the
+                    # next step re-queries instead of wedging the block pool.
+                    self.kv_cache_manager.lwd_rollback_allocation(request)
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -1341,6 +1373,9 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 request = request_queue.pop_request()
+                # LWD: the first successful admission settles the prefix
+                # snapshot (pins released, snapshot retired).
+                self.kv_cache_manager.lwd_commit_allocation(request)
                 self.deferred_waiting.discard(request)
                 self.running.append(request)
                 if num_external_computed_tokens > 0:
