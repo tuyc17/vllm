@@ -27,8 +27,11 @@ from __future__ import annotations
 import ctypes
 import os
 import threading
+from typing import Any
 
 import regex as re
+
+logger: Any
 
 try:  # normal deployment: the vllm package loggers
     from vllm.logger import init_logger
@@ -736,12 +739,14 @@ _OPS_AM_ZCOPY_OFF = 72
 
 def _iface_progress_enable(iface: int, flags: int) -> int:
     ptr = ctypes.c_void_p.from_address(iface + _IFACE_PROGRESS_ENABLE_OFF).value
+    assert ptr is not None
     fn = _ProgressEnableFn(ptr)
     return fn(ctypes.c_void_p(iface), flags)
 
 
 def _iface_progress(iface: int) -> int:
     ptr = ctypes.c_void_p.from_address(iface + _IFACE_PROGRESS_OFF).value
+    assert ptr is not None
     fn = _ProgressFn(ptr)
     return fn(ctypes.c_void_p(iface))
 
@@ -751,6 +756,7 @@ def _ep_put_zcopy(
 ) -> int:
     iface = ctypes.c_void_p.from_address(ep).value
     ptr = ctypes.c_void_p.from_address(iface + _OPS_PUT_ZCOPY_OFF).value
+    assert ptr is not None
     fn = _PutZcopyFn(ptr)
     return fn(
         ctypes.c_void_p(ep),
@@ -765,6 +771,7 @@ def _ep_put_zcopy(
 def _ep_am_bcopy(ep: int, am_id: int, pack_cb: int, arg: int, flags: int) -> int:
     iface = ctypes.c_void_p.from_address(ep).value
     ptr = ctypes.c_void_p.from_address(iface + _OPS_AM_BCOPY_OFF).value
+    assert ptr is not None
     fn = _AmBcopyFn(ptr)
     return fn(
         ctypes.c_void_p(ep),
@@ -787,6 +794,7 @@ def _ep_am_zcopy(
 ) -> int:
     iface = ctypes.c_void_p.from_address(ep).value
     ptr = ctypes.c_void_p.from_address(iface + _OPS_AM_ZCOPY_OFF).value
+    assert ptr is not None
     fn = _AmZcopyFn(ptr)
     return fn(
         ctypes.c_void_p(ep),

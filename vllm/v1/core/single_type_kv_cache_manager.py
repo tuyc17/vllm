@@ -973,6 +973,7 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         if top > watermark:
             self._partial_boundary_watermark[request.request_id] = top
 
+
 class RSWAManager(FullAttentionManager):
     """KV cache manager for Reference Sliding Window Attention (R-SWA).
 

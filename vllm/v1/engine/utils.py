@@ -264,6 +264,7 @@ class CoreEngineProcManager:
             and cloud_control_event_queue is None
             and coordination is not None
             and coordination.enabled
+            and vllm_config.lwd_config is not None
             and vllm_config.lwd_config.role == "cloud"
         ):
             from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_control import (

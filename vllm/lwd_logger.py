@@ -70,9 +70,7 @@ def init_lwd_logger(name: str) -> logging.Logger:
     lwd_logger.propagate = False
 
     stream = (
-        sys.stdout
-        if envs.VLLM_LOGGING_STREAM == "ext://sys.stdout"
-        else sys.stderr
+        sys.stdout if envs.VLLM_LOGGING_STREAM == "ext://sys.stdout" else sys.stderr
     )
     handler = logging.StreamHandler(stream)
     handler.setLevel(level)

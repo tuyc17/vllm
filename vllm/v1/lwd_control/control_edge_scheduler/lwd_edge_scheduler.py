@@ -671,6 +671,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             if finished_now and self.lwd_on_finish is not None:
                 self.lwd_on_finish(request)
             if finished_now:
+                assert finish_reason is not None
                 # The ground truth of the cloud's stop decision lands here:
                 # native finish settles the account (KV/cache release and
                 # the finished_req_ids handover all go through the native
@@ -1047,8 +1048,9 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         self, scheduler_output: SchedulerOutput
     ) -> SchedulerOutput:
         batch = scheduler_output.lwd_batch
-        assert batch is not None and batch.batch_meta is not None
+        assert batch is not None
         meta = batch.batch_meta
+        assert isinstance(meta, LwdEmbedBatch)
         request_id = meta.req_ids[0]
         connection = meta.connection_id
         request = self.requests.get(request_id)
@@ -1126,6 +1128,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                 )
             )
             req_ids.append(request_id)
+            assert request.prompt_token_ids is not None
             token_slices.append(
                 list(request.prompt_token_ids[offset : offset + num_tokens])
             )
@@ -1242,6 +1245,8 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                 f"(request {request.request_id})"
             )
         sp = request.sampling_params
+        if sp is None:
+            return
         unsupported = [
             name
             for name, value in (
@@ -1281,7 +1286,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                 f"(request {request.request_id})"
             )
         mm_config = self.vllm_config.model_config.multimodal_config
-        if mm_config.is_multimodal_pruning_enabled():
+        if mm_config is not None and mm_config.is_multimodal_pruning_enabled():
             raise ValueError(
                 "[LWD] prefill-only mode does not support multimodal "
                 f"pruning (EVS) (request {request.request_id})"

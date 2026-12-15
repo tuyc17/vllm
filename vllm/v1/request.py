@@ -58,6 +58,16 @@ class StreamingUpdate:
 
 
 class Request:
+    # LWD state is attached by the edge/cloud coordination paths as requests
+    # cross their native lifecycle boundaries.
+    lwd_resume_cap_tokens: int
+    lwd_first_range_announced: bool
+    lwd_speculative_hit: int
+    lwd_speculative_prefix: bool
+    lwd_speculative_start: int
+    lwd_prefix_speculative: bool
+    lwd_prefix_start: int
+
     def __init__(
         self,
         request_id: str,

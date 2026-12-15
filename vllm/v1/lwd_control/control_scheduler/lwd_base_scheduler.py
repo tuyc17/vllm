@@ -51,6 +51,8 @@ class LwdBaseScheduler(AsyncScheduler):
     """Common base class for edge/cloud schedulers (an AsyncScheduler
     subclass)."""
 
+    lwd_finished_records: dict[str, tuple[int, int | None, int]]
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         """Native-compatible scheduling entry: step_with_batch_queue passes
         throttle_prefills positionally; the signature converges here, and
@@ -188,7 +190,8 @@ class LwdBaseScheduler(AsyncScheduler):
                 self.deferred_waiting,
             ) = saved
             self.running += post[0]
-            self.waiting.extend(rest)
+            for request in rest:
+                self.waiting.add_request(request)
             for request in reversed(deferred):
                 self.waiting.prepend_request(request)
             for request in reversed(preempted):

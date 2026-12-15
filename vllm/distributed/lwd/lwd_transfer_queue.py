@@ -10,13 +10,14 @@ import threading
 import time
 from collections import deque
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 
 import torch
 
 from vllm.logger import logger
 from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdHostDoneEvent
 from vllm.v1.lwd_observability import lwd_observability
+from vllm.v1.lwd_observability.counters import LwdChannel, LwdCounterEvent
 
 from .lwd_transfer_future import LwdTransferFuture
 from .lwd_types import (
@@ -100,8 +101,11 @@ class LwdBaseTransferQueue:
             if count_abort and not already_skipped:
                 lwd_observability.count(
                     self.connection,
-                    self.channel_type.name,
-                    "SEND_ABORTED" if self.op == "send" else "RECV_ABORTED",
+                    cast(LwdChannel, self.channel_type.name),
+                    cast(
+                        LwdCounterEvent,
+                        "SEND_ABORTED" if self.op == "send" else "RECV_ABORTED",
+                    ),
                     seqno,
                 )
             self._advance_past_skipped()

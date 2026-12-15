@@ -82,12 +82,12 @@ def normalize_backend(cfg_or_backend: Any) -> str:
     return getattr(cfg_or_backend, "backend", None) or DEFAULT_BACKEND
 
 
-def channel_class(cfg_or_backend: Any = DEFAULT_BACKEND) -> type:
+def channel_class(cfg_or_backend: Any = DEFAULT_BACKEND) -> Any:
     """The selected backend's LwdUcxChannel class."""
     return _load_backend(normalize_backend(cfg_or_backend)).LwdUcxChannel
 
 
-def listener_class(backend: Any = DEFAULT_BACKEND) -> type:
+def listener_class(backend: Any = DEFAULT_BACKEND) -> Any:
     """The selected backend's LwdUcxListener class (same (host, port)
     constructor on both)."""
     return _load_backend(normalize_backend(backend)).LwdUcxListener

@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from vllm.logger import logger
 from vllm.v1.lwd_observability import lwd_observability
+from vllm.v1.lwd_observability.counters import LwdChannel, LwdCounterEvent
 
 from .lwd_transfer_future import LwdTransferFuture
 from .lwd_transfer_queue import LwdBaseTransferQueue
@@ -107,8 +108,11 @@ class LwdDataPlane:
                     pending.add(seqno)
                     lwd_observability.count(
                         connection_id,
-                        channel_type.name,
-                        "SEND_ABORTED" if op == "send" else "RECV_ABORTED",
+                        cast(LwdChannel, channel_type.name),
+                        cast(
+                            LwdCounterEvent,
+                            "SEND_ABORTED" if op == "send" else "RECV_ABORTED",
+                        ),
                         seqno,
                     )
                 return

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
 """边侧 executor 边界代理:统一承接 LWD 对执行器输出的三项契约。
 
   ① None 适配:底层"正常完成返回 None"(无输出批的默认形态)会被

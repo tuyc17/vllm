@@ -161,8 +161,8 @@ class MultiModalBudget:
             ) = self._get_max_items(modality, max_toks_per_item)
 
         self.mm_max_toks_per_item = tower_mm_max_toks_per_item
-        self.mm_max_items_per_prompt: Mapping[str, int] = mm_max_items_per_prompt
-        self.mm_max_items_per_batch: Mapping[str, int] = mm_max_items_per_batch
+        self.mm_max_items_per_prompt = mm_max_items_per_prompt
+        self.mm_max_items_per_batch = mm_max_items_per_batch
 
     def _get_max_items(
         self,

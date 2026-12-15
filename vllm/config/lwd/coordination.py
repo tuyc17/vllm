@@ -6,7 +6,7 @@ from typing import Any
 
 from pydantic.dataclasses import dataclass
 
-from .topology import LwdCoordination, LwdString
+from .topology import LwdCoordination, LwdString, _reject_legacy_coordination_fields
 
 
 @dataclass(frozen=True)
@@ -17,7 +17,7 @@ class LwdCoordinationConfig(LwdCoordination):
     def from_dict(
         cls, raw: dict[str, Any], *, cloud_id: int | None = None
     ) -> "LwdCoordinationConfig":
-        raw = LwdCoordination.reject_legacy_fields(dict(raw))
+        raw = _reject_legacy_coordination_fields(dict(raw))
         defaults = {} if cloud_id is None else {"instance_id": f"cloud-{cloud_id}"}
         return cls(**(defaults | raw))
 

@@ -197,6 +197,8 @@ class APIServerProcessManager:
             output_listeners: Output listeners for each API server
             stats_update_address: Optional stats update address
             tensor_queue: Optional tensor IPC queue for sharing MM tensors
+            client_count: Total number of frontend clients; defaults to num_servers
+            client_indices: Client index for each API server process
 
         """
         self.listen_address = listen_address

@@ -23,7 +23,7 @@ import time
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
-from typing import Any
+from typing import Any, cast
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -225,9 +225,10 @@ class LwdCloudControlBridge:
             return None
         registration = current
         started_wait = asyncio.create_task(registration.started.wait())
+        waiters: set[asyncio.Future[Any]] = {registration.future, started_wait}
         try:
             done, _ = await asyncio.wait(
-                {registration.future, started_wait},
+                waiters,
                 timeout=timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
@@ -333,19 +334,24 @@ class LwdCloudControlBridge:
         """Settle futures only on the event-loop thread."""
         kind = event.get("type")
         request_id = event.get("request_id")
+        if not isinstance(request_id, str):
+            logger.warning("[LWD][ctrl] event without a valid request_id: %s", event)
+            return
         if kind == "probe":
             with self._lock:
                 registered = self._probe_futures.get(request_id)
                 if registered is None or registered[0] != event.get("engine_index"):
                     return
                 self._probe_futures.pop(request_id, None)
-                future = registered[1]
-            if future.done():
+                probe_future = registered[1]
+            if probe_future.done():
                 return
             if event.get("ok"):
-                future.set_result(event.get("result"))
+                probe_future.set_result(cast(LwdProbeResult, event.get("result")))
             else:
-                future.set_exception(RuntimeError(event.get("error") or "probe failed"))
+                probe_future.set_exception(
+                    RuntimeError(event.get("error") or "probe failed")
+                )
             return
         if kind in ("usage_start", "usage"):
             with self._lock:
@@ -369,13 +375,13 @@ class LwdCloudControlBridge:
             if kind == "usage_start":
                 registration.started.set()
                 return
-            future = registration.future
-            if future.done():
+            usage_future = registration.future
+            if usage_future.done():
                 logger.warning(
                     "[LWD][ctrl] usage event arrived too late req=%s", request_id
                 )
                 return
-            future.set_result(event.get("usage"))
+            usage_future.set_result(cast(LwdUsage | None, event.get("usage")))
 
 
 class LwdCloudControlProcessor:

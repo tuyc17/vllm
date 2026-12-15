@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any
+from typing import Any, cast
 
 import torch
 
 from vllm.v1.lwd_observability import lwd_observability
+from vllm.v1.lwd_observability.counters import LwdChannel, LwdCounterEvent
 
 from .lwd_types import (
     LwdTransferRequest,
@@ -70,9 +71,9 @@ class LwdTransferFuture:
                 return
             self._posted_observed = True
         request = self._request
-        event = "SEND_POSTED" if request.op == "send" else "RECV_POSTED"
+        event: LwdCounterEvent = "SEND_POSTED" if request.op == "send" else "RECV_POSTED"
         lwd_observability.count(
-            request.connection, request.channel.name, event, request.seqno
+            request.connection, cast(LwdChannel, request.channel.name), event, request.seqno
         )
 
     def _observe_completion(self) -> None:
@@ -84,9 +85,9 @@ class LwdTransferFuture:
                 return
             self._completion_observed = True
         request = self._request
-        event = "SEND_DONE" if request.op == "send" else "RECV_DONE"
+        event: LwdCounterEvent = "SEND_DONE" if request.op == "send" else "RECV_DONE"
         lwd_observability.count(
-            request.connection, request.channel.name, event, request.seqno
+            request.connection, cast(LwdChannel, request.channel.name), event, request.seqno
         )
 
     def _observe_failure(self) -> None:
@@ -98,9 +99,9 @@ class LwdTransferFuture:
                 return
             self._completion_observed = True
         request = self._request
-        event = "SEND_FAILED" if request.op == "send" else "RECV_FAILED"
+        event: LwdCounterEvent = "SEND_FAILED" if request.op == "send" else "RECV_FAILED"
         lwd_observability.count(
-            request.connection, request.channel.name, event, request.seqno
+            request.connection, cast(LwdChannel, request.channel.name), event, request.seqno
         )
 
     # ------------------------------------------------------------------ #

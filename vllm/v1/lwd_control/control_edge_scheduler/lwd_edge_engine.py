@@ -802,7 +802,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                     request.request_id,
                 )
                 speculative = False
-            if speculative:
+            if speculative and control is not None:
                 # The cloud re-feeds bounded-replay rows before a hit; embed
                 # from there so both sides land on the same first row. The
                 # notify still carries the hit itself: the cloud's native

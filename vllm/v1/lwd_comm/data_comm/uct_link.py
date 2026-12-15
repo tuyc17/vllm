@@ -728,7 +728,7 @@ class UctLink:
         bcopy returns when the payload is copied; completion is tracked
         by the transport's internal flow."""
         hdr = struct.pack(_AM_HDR_FMT, tag)
-        holder = {"data": hdr + payload, "pos": 0}
+        holder: dict[str, Any] = {"data": hdr + payload, "pos": 0}
 
         def pack_cb(dest, arg):  # noqa: ANN001
             d = holder["data"]

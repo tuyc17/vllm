@@ -320,6 +320,10 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
     def model_runner_output(self) -> ModelRunnerOutput:
         return self._model_runner_output
 
+    @model_runner_output.setter
+    def model_runner_output(self, value: ModelRunnerOutput) -> None:
+        self._model_runner_output = value
+
     def get_output(self) -> ModelRunnerOutput:
         """Copy the device tensors to the host and return a ModelRunnerOutput.
 
@@ -445,6 +449,10 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
     @property
     def model_runner_output(self) -> ModelRunnerOutput:
         return self._model_runner_output
+
+    @model_runner_output.setter
+    def model_runner_output(self, value: ModelRunnerOutput) -> None:
+        self._model_runner_output = value
 
     def get_output(self) -> ModelRunnerOutput:
         """Copy the device tensors to the host and return a ModelRunnerOutput.

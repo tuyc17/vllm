@@ -348,6 +348,7 @@ class LwdProbeQueryAdapter:
         return view
 
     def _query(self, manifest: LwdPrefixManifest) -> LwdProbeResult:
+        from vllm.v1.core.kv_cache_utils import BlockHash
         from vllm.v1.lwd_control.lwd_comm.lwd_prefix import LwdProbeResult
 
         if not self._prefix_caching:
@@ -374,7 +375,7 @@ class LwdProbeQueryAdapter:
                 f"({manifest.block_size} != {self._hash_block_size})"
             )
         _, hit, _ = self._coordinator.find_longest_cache_hit(
-            list(manifest.full_block_hashes),
+            [BlockHash(hash_value) for hash_value in manifest.full_block_hashes],
             max_cache_hit_length=max(0, manifest.prompt_tokens - 1),
         )
         hit = hit // self._hash_block_size * self._hash_block_size

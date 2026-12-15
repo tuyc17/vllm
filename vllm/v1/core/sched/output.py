@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
     from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm.v1.lwd_control.lwd_comm.lwd_messages import LwdC2eNotify
     from vllm.v1.request import Request
 else:
     AuxOutputConnectorMetadata = object
@@ -37,6 +38,7 @@ else:
     PoolingParams = object
     SamplingParams = object
     Request = object
+    LwdC2eNotify = object
 
 
 class LwdBatchType(enum.Enum):
@@ -388,6 +390,7 @@ class SchedulerOutput:
     # Deprecated: cascade attention has been removed, so this is always empty.
     # Kept for out-of-tree schedulers and workers.
     num_common_prefix_blocks: list[int] = field(default_factory=list)
+    lwd_c2e_notify: list[LwdC2eNotify] | None = None
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

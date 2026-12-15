@@ -409,7 +409,7 @@ class LwdUcxChannel:
         self._early_count = 0
         # slot leases released by the consumer: (gen, tag) pairs
         # ACKed from the IO loop (UCT posts must stay single-threaded)
-        self._ack_todo: deque[int] = deque()
+        self._ack_todo: deque[tuple[int, int]] = deque()
 
         # link lifecycle
         self._q: queue.Queue[Any | None] = queue.Queue()
@@ -1038,6 +1038,8 @@ class LwdUcxChannel:
         TCP keepalive's job, not this loop's. Exits on any error --
         sends then simply fall back to slot delivery."""
         fd = link.tcp_fd
+        if fd is None:
+            return
         with contextlib.suppress(Exception):
             _sock.c_set_sock_timeouts(fd, 0)  # timeval{0,0} = blocking
         while not self._stopped and self._link is link:
@@ -1358,7 +1360,7 @@ class LwdUcxChannel:
                 # the last reference dying) queues the slot's ACK for
                 # the IO loop -- UCP's pre-posted-buffer lifecycle
                 fin = weakref.finalize(view, self._ack_todo.append, (self._gen, tag))
-                fin.atexit = False
+                setattr(fin, "atexit", False)
                 self._settle(op, view)
                 return  # ACK rides the view release
             # rare path: no consumer yet -- materialize bytes (the early
@@ -1606,7 +1608,7 @@ class _Link:
             lwd_logger.warning(
                 "[ucx-chan][tgt] %s publish tag=%d addr=%#x over TCP "
                 "failed (sender falls back to slot)",
-                self._name,
+                self._ch._name,
                 tag,
                 addr,
             )
