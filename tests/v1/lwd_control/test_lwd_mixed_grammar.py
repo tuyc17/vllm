@@ -1,0 +1,781 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import hashlib
+import queue
+from pathlib import Path
+from types import MethodType, SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from vllm.config.lwd import LwdConnectionId
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
+    LwdCloudParamsNotify,
+    LwdGrammarChunkNotify,
+    LwdGrammarStatusNotify,
+    LwdRequestNotify,
+)
+from vllm.v1.lwd_control.lwd_mixed.lwd_grammar_artifacts import (
+    LwdGrammarArtifactError,
+    LwdGrammarArtifactStore,
+)
+from vllm.v1.lwd_control.lwd_mixed.lwd_grammar_upload import (
+    LwdGrammarUploadQueue,
+)
+from vllm.v1.request import Request
+
+
+def _artifact(payload: bytes) -> tuple[str, bytes]:
+    return "mgram_" + hashlib.sha256(payload).hexdigest(), payload
+
+
+def test_store_reassembles_and_publishes_content_addressed_artifact(tmp_path):
+    handle, payload = _artifact(b'{"format":"test","payload":"grammar"}')
+    store = LwdGrammarArtifactStore(tmp_path)
+
+    assert not store.accept_chunk("edge-0", handle, 0, len(payload), payload[:9])
+    assert store.accept_chunk("edge-0", handle, 1, len(payload), payload[9:])
+    assert store.contains(handle)
+    assert store.accept_chunk("edge-1", handle, 0, len(payload), payload)
+    assert (tmp_path / f"{handle}.json").read_bytes() == payload
+
+
+def test_store_rejects_digest_mismatch_without_publishing(tmp_path):
+    handle, payload = _artifact(b"valid")
+    store = LwdGrammarArtifactStore(tmp_path)
+
+    with pytest.raises(LwdGrammarArtifactError, match="digest") as error:
+        store.accept_chunk("edge-0", handle, 0, len(payload), b"other")
+
+    assert error.value.error_code == "invalid_artifact"
+    assert not store.contains(handle)
+
+
+def test_store_rejects_noncontiguous_chunks_and_clears_failed_assembly(tmp_path):
+    handle, payload = _artifact(b"abcdefgh")
+    store = LwdGrammarArtifactStore(tmp_path)
+
+    with pytest.raises(LwdGrammarArtifactError, match="index"):
+        store.accept_chunk("edge-0", handle, 1, len(payload), payload[4:])
+    assert store.accept_chunk("edge-0", handle, 0, len(payload), payload)
+
+
+def test_store_enforces_artifact_limit_before_buffering(tmp_path):
+    handle, payload = _artifact(b"too large")
+    store = LwdGrammarArtifactStore(tmp_path, max_artifact_bytes=4)
+
+    with pytest.raises(LwdGrammarArtifactError) as error:
+        store.accept_chunk("edge-0", handle, 0, len(payload), payload)
+
+    assert error.value.error_code == "too_large"
+    assert not store.contains(handle)
+
+
+def test_store_evicts_only_unpinned_lru_entries(tmp_path):
+    first_handle, first = _artifact(b"first")
+    second_handle, second = _artifact(b"second")
+    store = LwdGrammarArtifactStore(tmp_path, max_cached_bytes=10)
+    store.accept_chunk("edge-0", first_handle, 0, len(first), first)
+    store.pin("request-0", first_handle)
+    store.accept_chunk("edge-0", second_handle, 0, len(second), second)
+    store.evict()
+
+    assert store.contains(first_handle)
+    assert not store.contains(second_handle)
+    store.release("request-0")
+    third_handle, third = _artifact(b"third!!")
+    store.accept_chunk("edge-0", third_handle, 0, len(third), third)
+    assert not store.contains(first_handle)
+    assert store.contains(third_handle)
+
+
+def test_upload_pump_observes_backpressure_and_sends_request_last():
+    handle, payload = _artifact(b"abcdefgh")
+    chunks = []
+    requests = []
+    sender_results = iter((True, False, True, True))
+
+    def send_chunk(*args: object) -> bool:
+        chunks.append(args)
+        return next(sender_results)
+
+    def send_request(*args: object) -> bool:
+        requests.append(args)
+        return True
+
+    uploads = LwdGrammarUploadQueue(
+        send_chunk=send_chunk,
+        send_request=send_request,
+        chunk_size=4,
+    )
+    uploads.submit("cloud-0", "request-0", handle, payload)
+
+    assert uploads.pump(max_chunks=3) == 1
+    assert requests == []
+    assert [chunk[2] for chunk in chunks] == [0, 1]
+    assert uploads.pump(max_chunks=3) == 1
+    assert [chunk[2] for chunk in chunks] == [0, 1, 1]
+    assert requests == [("cloud-0", "request-0", handle)]
+
+    uploads.submit("cloud-0", "request-1", handle, payload)
+    assert uploads.pump() == 0
+    assert requests[-1] == ("cloud-0", "request-1", handle)
+
+
+def test_upload_retries_only_request_notify_under_backpressure():
+    handle, payload = _artifact(b"abcdefgh")
+    chunks = []
+    requests = []
+    request_results = iter((False, True, True))
+
+    def send_chunk(*args: object) -> bool:
+        chunks.append(args)
+        return True
+
+    def send_request(*args: object) -> bool:
+        requests.append(args)
+        return next(request_results)
+
+    uploads = LwdGrammarUploadQueue(
+        send_chunk=send_chunk,
+        send_request=send_request,
+        chunk_size=4,
+    )
+    uploads.submit("cloud-0", "request-0", handle, payload)
+
+    assert uploads.pump(max_chunks=3) == 2
+    assert uploads.pending
+    assert len(chunks) == 2
+    assert requests == [("cloud-0", "request-0", handle)]
+
+    assert uploads.pump() == 0
+    assert not uploads.pending
+    assert len(chunks) == 2
+    assert requests == [("cloud-0", "request-0", handle)] * 2
+
+    uploads.submit("cloud-0", "request-1", handle, payload)
+    assert not uploads.pending
+    assert uploads.pump() == 0
+    assert len(chunks) == 2
+    assert len(requests) == 3
+
+
+def _remote_request(request_id: str, *, nonce: int = 0) -> Request:
+    request = Request(
+        request_id=request_id,
+        prompt_token_ids=[1, 2, 3],
+        sampling_params=SamplingParams(
+            structured_outputs=StructuredOutputsParams(regex="[a-z]+")
+        ),
+        pooling_params=None,
+    )
+    request.lwd_prefix_nonce = nonce
+    structured = request.structured_output_request
+    assert structured is not None
+    structured.wait_for_remote_grammar(30.0)
+    return request
+
+
+def test_edge_controller_sends_artifact_then_applies_matching_ready(tmp_path):
+    from vllm.v1.lwd_control.lwd_mixed.lwd_edge_mixed import (
+        LwdEdgeMixedGrammar,
+    )
+
+    connection = LwdConnectionId(0, 0, 0)
+    clouds = {connection: _cloud_params()}
+    sent = []
+
+    def send(*args: object) -> bool:
+        sent.append(args)
+        return True
+
+    controller = LwdEdgeMixedGrammar(
+        planner=_planner(tmp_path),
+        cloud_params=clouds,
+        send=send,
+        chunk_size=4,
+    )
+    request = _remote_request("request-0", nonce=7)
+    planned = controller.prepare(request, connection)
+    notify = LwdRequestNotify(request.request_id, 3, prefix_nonce=7)
+
+    controller.submit(request, connection, planned.payload, notify)
+    controller.pump()
+
+    assert isinstance(sent[0][1], LwdGrammarChunkNotify)
+    assert sent[-1][1] is notify
+    assert sent[-1][1].structured_outputs == planned.handle
+    assert not controller.pending
+    assert not request.structured_output_request.is_grammar_ready
+    controller.handle_status(
+        connection,
+        LwdGrammarStatusNotify(request.request_id, prefix_nonce=7),
+        {request.request_id: request},
+    )
+    assert request.structured_output_request.is_grammar_ready
+
+
+def test_edge_controller_lock_error_updates_only_the_cloud_dp(tmp_path):
+    from vllm.v1.lwd_control.lwd_mixed.lwd_edge_mixed import (
+        LwdEdgeMixedGrammar,
+    )
+
+    selected = LwdConnectionId(0, 0, 0)
+    sibling = LwdConnectionId(0, 0, 1)
+    clouds = {selected: _cloud_params(), sibling: _cloud_params()}
+    controller = LwdEdgeMixedGrammar(
+        planner=_planner(tmp_path),
+        cloud_params=clouds,
+        send=lambda *args: True,
+    )
+    request = _remote_request("request-0", nonce=3)
+    stale = _remote_request("stale", nonce=1)
+
+    controller.handle_status(
+        selected,
+        LwdGrammarStatusNotify(
+            request.request_id,
+            prefix_nonce=3,
+            error_code="backend_locked",
+            locked_backend="guidance",
+            error="cloud selected another backend",
+        ),
+        {request.request_id: request, stale.request_id: stale},
+    )
+    controller.handle_status(
+        selected,
+        LwdGrammarStatusNotify(stale.request_id, prefix_nonce=2, error="stale"),
+        {request.request_id: request, stale.request_id: stale},
+    )
+
+    assert clouds[selected].structured_output_locked_backend == "guidance"
+    assert clouds[sibling].structured_output_locked_backend == ""
+    error = request.structured_output_request.grammar
+    assert isinstance(error, Exception)
+    assert "locked_backend=guidance" in str(error)
+    assert stale.structured_output_request.grammar is None
+
+
+class _TrustedFactory:
+    def __init__(self, output_dir: Path, backend: str = "auto") -> None:
+        from mixed_tokenizer.trusted_constraints import GrammarSpec
+
+        self.output_dir = output_dir
+        self.backend = backend
+        self.calls: list[tuple[GrammarSpec, str | None, str | None]] = []
+
+    def compile(self, spec, *, route):
+        backend = route.backend or self.backend
+        if backend == "auto":
+            backend = "xgrammar"
+        payload = f"{backend}:{spec.kind}".encode()
+        handle = ("mgram_" if backend == "xgrammar" else "lgram_") + hashlib.sha256(
+            payload
+        ).hexdigest()
+        path = self.output_dir / f"{handle}.json"
+        path.write_bytes(payload)
+        self.calls.append((spec, route.backend, route.target))
+        return {"handle": handle, "path": str(path), "backend": backend}
+
+
+def _cloud_params(*, locked: str = "", profile: str = "profile-0"):
+    return LwdCloudParamsNotify(
+        max_num_batched_tokens=8192,
+        max_num_seqs=16,
+        num_speculative_tokens=0,
+        structured_output_protocol="mixed-grammar-handle-v1",
+        structured_output_locked_backend=locked,
+        mixed_profile_id=profile,
+        grammar_profile_sha256="profile-digest-0",
+    )
+
+
+def _planner(tmp_path: Path, backend: str = "auto"):
+    from vllm.v1.lwd_control.lwd_mixed.lwd_trusted_planner import (
+        LwdTrustedGrammarPlanner,
+    )
+
+    return LwdTrustedGrammarPlanner(
+        factory=_TrustedFactory(tmp_path, backend),
+        backend=backend,
+        profile_id="profile-0",
+        profile_sha256="profile-digest-0",
+    )
+
+
+def test_planner_uses_native_auto_route_and_replaces_constraint(tmp_path):
+    planner = _planner(tmp_path)
+    params = StructuredOutputsParams(regex="[a-z]+")
+
+    planned = planner.plan(params, "cloud-0-dp-0", _cloud_params())
+
+    assert planned.backend == "xgrammar"
+    assert planned.payload == b"xgrammar:regex"
+    assert params.serialized_grammar_handle == planned.handle
+    assert params.regex is None
+    assert params._backend == "xgrammar"
+    spec, route_backend, target = planner.factory.calls[0]
+    assert (spec.kind, spec.source) == ("regex", "[a-z]+")
+    assert route_backend is None
+    assert target == "cloud-0-dp-0"
+
+
+def test_planner_follows_cloud_dp_lock_per_request(tmp_path):
+    planner = _planner(tmp_path)
+    params = StructuredOutputsParams(choice=["yes", "no"])
+
+    planned = planner.plan(params, "cloud-0-dp-1", _cloud_params(locked="guidance"))
+
+    assert planned.backend == "guidance"
+    assert params._backend == "guidance"
+    _, route_backend, target = planner.factory.calls[0]
+    assert route_backend == "guidance"
+    assert target == "cloud-0-dp-1"
+
+
+@pytest.mark.parametrize(
+    ("backend", "cloud", "locked_backend"),
+    [
+        ("guidance", _cloud_params(locked="xgrammar"), "xgrammar"),
+        ("auto", _cloud_params(profile="other-profile"), ""),
+        ("auto", _cloud_params(locked="outlines"), "outlines"),
+    ],
+)
+def test_planner_rejects_incompatible_cloud_before_compiling(
+    tmp_path, backend, cloud, locked_backend
+):
+    from vllm.v1.lwd_control.lwd_mixed.lwd_trusted_planner import (
+        LwdMixedGrammarError,
+    )
+
+    planner = _planner(tmp_path, backend)
+    with pytest.raises(LwdMixedGrammarError) as error:
+        planner.plan(StructuredOutputsParams(regex="a+"), "cloud-0-dp-0", cloud)
+
+    assert error.value.locked_backend == locked_backend
+    assert planner.factory.calls == []
+
+
+def test_planner_wraps_compiler_failure_with_cloud_lock(tmp_path):
+    from vllm.v1.lwd_control.lwd_mixed.lwd_trusted_planner import (
+        LwdMixedGrammarError,
+    )
+
+    class _FailingFactory(_TrustedFactory):
+        def compile(self, spec, *, route):
+            raise RuntimeError("compiler unavailable")
+
+    planner = _planner(tmp_path)
+    planner.factory = _FailingFactory(tmp_path)
+
+    with pytest.raises(LwdMixedGrammarError) as error:
+        planner.plan(
+            StructuredOutputsParams(regex="a+"),
+            "cloud-0-dp-0",
+            _cloud_params(locked="guidance"),
+        )
+
+    assert error.value.error_code == "compile_error"
+    assert error.value.locked_backend == "guidance"
+    assert "compiler unavailable" in str(error.value)
+
+
+def test_edge_controller_connection_reset_forgets_uploaded_handles(tmp_path):
+    from vllm.v1.lwd_control.lwd_mixed.lwd_edge_mixed import (
+        LwdEdgeMixedGrammar,
+    )
+
+    connection = LwdConnectionId(0, 0, 0)
+    sent = []
+
+    def send(*args: object) -> bool:
+        sent.append(args)
+        return True
+
+    controller = LwdEdgeMixedGrammar(
+        planner=_planner(tmp_path),
+        cloud_params={connection: _cloud_params()},
+        send=send,
+    )
+    first = _remote_request("first")
+    planned = controller.prepare(first, connection)
+    controller.submit(first, connection, planned.payload, LwdRequestNotify("first", 3))
+    controller.pump()
+    sent.clear()
+
+    controller.clear_connection(connection)
+    second = _remote_request("second")
+    controller.prepare(second, connection)
+    controller.submit(
+        second,
+        connection,
+        planned.payload,
+        LwdRequestNotify("second", 3),
+    )
+    controller.pump()
+
+    assert isinstance(sent[0][1], LwdGrammarChunkNotify)
+    assert isinstance(sent[-1][1], LwdRequestNotify)
+    assert sent[-1][1].structured_outputs == planned.handle
+
+
+class _CloudManager:
+    def __init__(self, locked_backend: str = "") -> None:
+        self.locked_backend = locked_backend or None
+
+
+def _cloud_controller(
+    tmp_path: Path, *, backend: str = "auto", locked_backend: str = ""
+):
+    from vllm.v1.lwd_control.lwd_mixed.lwd_cloud_mixed import (
+        LwdCloudMixedGrammar,
+    )
+
+    return LwdCloudMixedGrammar(
+        store=LwdGrammarArtifactStore(tmp_path),
+        configured_backend=backend,
+        manager=_CloudManager(locked_backend),
+        profile_id="profile-0",
+        profile_sha256="profile-digest-0",
+    )
+
+
+def test_cloud_pin_rejects_missing_handle_without_retransmission(tmp_path):
+    from vllm.v1.lwd_control.lwd_mixed.lwd_trusted_planner import (
+        LwdMixedGrammarError,
+    )
+
+    controller = _cloud_controller(tmp_path)
+    handle, _ = _artifact(b"not-uploaded")
+
+    with pytest.raises(LwdMixedGrammarError) as error:
+        controller.pin("e0-request", handle, "edge-0")
+
+    assert error.value.error_code == "missing_handle"
+    assert not controller.pending
+
+
+def test_cloud_pin_enforces_explicit_backend_before_cache_lookup(tmp_path):
+    from vllm.v1.lwd_control.lwd_mixed.lwd_trusted_planner import (
+        LwdMixedGrammarError,
+    )
+
+    controller = _cloud_controller(tmp_path, backend="guidance")
+    handle, _ = _artifact(b"xgrammar")
+
+    with pytest.raises(LwdMixedGrammarError) as error:
+        controller.pin("e0-request", handle, "edge-0")
+
+    assert error.value.error_code == "backend_mismatch"
+    assert error.value.locked_backend == "guidance"
+
+
+def test_cloud_poll_reports_ready_once_and_releases_request_pin(tmp_path):
+    from concurrent.futures import Future
+
+    from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
+
+    controller = _cloud_controller(tmp_path)
+    handle, payload = _artifact(b"compiled")
+    controller.store.accept_chunk("edge-0", handle, 0, len(payload), payload)
+    controller.pin("e0-request", handle, "edge-0")
+    request = Request(
+        request_id="e0-request",
+        prompt_token_ids=[],
+        sampling_params=SamplingParams(
+            structured_outputs=StructuredOutputsParams(serialized_grammar_handle=handle)
+        ),
+        pooling_params=None,
+    )
+    request.lwd_prefix_nonce = 9
+    future = Future[object]()
+    request.structured_output_request.grammar = future
+    peer = LwdPeer(0, 0)
+    controller.track(peer, request)
+
+    assert controller.poll() == []
+    future.set_result(object())
+    completed = controller.poll()
+
+    assert len(completed) == 1
+    completed_peer, status = completed[0]
+    assert completed_peer == peer
+    assert status.request_id == "request"
+    assert status.prefix_nonce == 9
+    assert status.error == ""
+    assert controller.poll() == []
+    controller.release("e0-request")
+    assert not controller.pending
+
+
+def test_cloud_poll_returns_request_scoped_compile_error(tmp_path):
+    from concurrent.futures import Future
+
+    from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
+
+    controller = _cloud_controller(tmp_path, locked_backend="xgrammar")
+    handle, payload = _artifact(b"compiled")
+    controller.store.accept_chunk("edge-0", handle, 0, len(payload), payload)
+    controller.pin("e0-request", handle, "edge-0")
+    request = Request(
+        request_id="e0-request",
+        prompt_token_ids=[],
+        sampling_params=SamplingParams(
+            structured_outputs=StructuredOutputsParams(serialized_grammar_handle=handle)
+        ),
+        pooling_params=None,
+    )
+    future = Future[object]()
+    future.set_exception(ValueError("bad grammar"))
+    request.structured_output_request.grammar = future
+    controller.track(LwdPeer(0, 0), request)
+
+    _, status = controller.poll()[0]
+
+    assert status.error_code == "compile_error"
+    assert status.locked_backend == "xgrammar"
+    assert "bad grammar" in status.error
+    assert not controller.pending
+
+
+def test_cloud_poll_maps_async_backend_conflict_to_lock_status(tmp_path):
+    from concurrent.futures import Future
+
+    from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
+
+    controller = _cloud_controller(tmp_path, locked_backend="xgrammar")
+    handle, _ = _artifact(b"compiled")
+    request = Request(
+        request_id="e0-request",
+        prompt_token_ids=[],
+        sampling_params=SamplingParams(
+            structured_outputs=StructuredOutputsParams(serialized_grammar_handle=handle)
+        ),
+        pooling_params=None,
+    )
+    future = Future[object]()
+    future.set_exception(
+        ValueError("request resolved to guidance; locked_backend=xgrammar")
+    )
+    request.structured_output_request.grammar = future
+    controller.track(LwdPeer(0, 0), request)
+
+    _, status = controller.poll()[0]
+
+    assert status.error_code == "backend_locked"
+    assert status.locked_backend == "xgrammar"
+
+
+def test_cloud_connection_reset_releases_all_request_ownership(tmp_path):
+    from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
+
+    controller = _cloud_controller(tmp_path)
+    handle, payload = _artifact(b"compiled")
+    controller.store.accept_chunk("edge-0", handle, 0, len(payload), payload)
+    controller.pin("e0-request", handle, "edge-0")
+    controller.track(LwdPeer(0, 0), _remote_request("e0-request"))
+
+    controller.clear_connection("edge-0")
+
+    assert not controller.pending
+    assert controller._connections == {}
+    assert controller.store._pins == {}
+
+
+def _cloud_engine(controller):
+    import queue
+    from types import SimpleNamespace
+
+    from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_engine import (
+        LwdCloudEngineCoreMixin,
+    )
+    from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_ledger import (
+        LwdCloudLedger,
+    )
+
+    engine = LwdCloudEngineCoreMixin.__new__(LwdCloudEngineCoreMixin)
+    engine.lwd_config = SimpleNamespace(
+        instance_id=0, topology=SimpleNamespace(dynamic_membership=False)
+    )
+    engine._lwd_mixed = controller
+    engine._lwd_membership_runtime = None
+    engine.input_queue = queue.Queue()
+    engine.scheduler = SimpleNamespace(requests={})
+    engine._lwd_ledger = LwdCloudLedger(engine.scheduler)
+    return engine
+
+
+def test_cloud_chunk_dispatch_only_queues_for_engine_thread(tmp_path):
+    from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
+
+    controller = _cloud_controller(tmp_path)
+    engine = _cloud_engine(controller)
+    handle, payload = _artifact(b"queued")
+    notify = LwdGrammarChunkNotify(handle, 0, len(payload), payload)
+    from vllm.v1.lwd_control.lwd_comm.lwd_messages import LwdExtra
+
+    assert engine._lwd_dispatch_message(LwdPeer(0, 0), notify, LwdExtra())
+    assert not controller.store.contains(handle)
+    _, queued = engine.input_queue.get_nowait()
+    assert queued[1] == notify
+
+
+def test_cloud_missing_handle_fails_only_request_and_reports_status(tmp_path):
+    from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
+    from vllm.v1.lwd_control.lwd_comm.lwd_messages import LwdExtra
+
+    controller = _cloud_controller(tmp_path)
+    engine = _cloud_engine(controller)
+    peer = LwdPeer(0, 0)
+    handle, _ = _artifact(b"absent")
+    notify = LwdRequestNotify(
+        request_id="request",
+        num_prompt_tokens=1,
+        prefix_nonce=17,
+        structured_outputs=handle,
+    )
+    sent = []
+    failures: list[str] = []
+    engine._lwd_send_until_queued = lambda peer, status: sent.append((peer, status))
+    engine._lwd_fail = failures.append
+
+    engine._lwd_handle_edge_message(peer, notify, LwdExtra())
+
+    assert failures == []
+    assert engine.input_queue.empty()
+    assert engine._lwd_ledger.prompt_lens == {}
+    assert sent[0][0] == peer
+    status = sent[0][1]
+    assert status.request_id == "request"
+    assert status.prefix_nonce == 17
+    assert status.error_code == "missing_handle"
+    assert not controller.pending
+
+
+class _RoutingModelFamily:
+    def admit(self, request: Request) -> None:
+        pass
+
+    def release(self, request_id: str) -> None:
+        pass
+
+    def request_metadata(self, request: Request):
+        return SimpleNamespace(image_placeholder_spans=())
+
+    def prompt_mrope_positions(self, request_id: str) -> bytes:
+        return b""
+
+
+def _mixed_routing_engine(tmp_path: Path, *, backend: str = "auto", gateway=False):
+    from vllm.v1.lwd_control.control_edge_scheduler.lwd_cloud_dp_account import (
+        LwdCloudDpAccount,
+    )
+    from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_engine import (
+        LwdEdgeEngineCore,
+    )
+    from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_scheduler import (
+        LwdEdgeScheduler,
+    )
+    from vllm.v1.lwd_control.control_edge_scheduler.lwd_gateway_activation import (
+        LwdGatewayActivationManager,
+    )
+    from vllm.v1.lwd_control.lwd_mixed.lwd_edge_mixed import LwdEdgeMixedGrammar
+
+    locked = LwdConnectionId(0, 0, 0)
+    selected = LwdConnectionId(0, 0, 1)
+    scheduler = object.__new__(LwdEdgeScheduler)
+    scheduler._lwd_connections = (locked, selected)
+    scheduler._lwd_accounts = {
+        connection: LwdCloudDpAccount(connection)
+        for connection in scheduler._lwd_connections
+    }
+    scheduler._lwd_last_engine = -1
+    scheduler._lwd_edge_share = False
+    scheduler._lwd_instance_id = 0
+    scheduler._lwd_route = {}
+    scheduler._lwd_silent_routes = frozenset()
+    scheduler._lwd_edge_id_of = MethodType(LwdEdgeScheduler._lwd_edge_id_of, scheduler)
+    scheduler._lwd_validate_request = MethodType(
+        LwdEdgeScheduler._lwd_validate_request, scheduler
+    )
+    scheduler.lwd_model_family = _RoutingModelFamily()
+    scheduler.lwd_edge_cancel_admission = MethodType(
+        LwdEdgeScheduler.lwd_edge_cancel_admission, scheduler
+    )
+    engine = object.__new__(LwdEdgeEngineCore)
+    from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
+
+    engine.scheduler = scheduler
+    engine._lwd_clouds = {locked: LwdPeer(0, 0), selected: LwdPeer(0, 1)}
+    engine._lwd_runtime_connections = set()
+    engine._lwd_serviceable_connections = set()
+    engine._lwd_heartbeat = SimpleNamespace(silent_routes=lambda: frozenset())
+    engine._lwd_coord_clients = {}
+    engine._lwd_probe_chains = {}
+    engine._lwd_rejection_reasons = {}
+    engine.aborts_queue = queue.Queue()
+    engine.lwd_config = SimpleNamespace(coordination=None)
+    engine._lwd_gate_reason = lambda request: None
+    engine._lwd_probe_manager = (
+        Mock(spec=LwdGatewayActivationManager) if gateway else Mock()
+    )
+    sent = []
+
+    def send(peer: LwdPeer, msg, extra=None) -> bool:
+        sent.append((peer, msg))
+        return True
+
+    engine._lwd_send = send
+    clouds = {
+        locked: _cloud_params(locked="xgrammar"),
+        selected: _cloud_params(locked="guidance"),
+    }
+    planner = _planner(tmp_path, backend)
+    engine._lwd_mixed = LwdEdgeMixedGrammar(
+        planner=planner, cloud_params=clouds, send=engine._lwd_try_send
+    )
+    return engine, planner, locked, selected, sent
+
+
+def _routing_request() -> Request:
+    request = _remote_request("routing-request", nonce=5)
+    request.skip_reading_prefix_cache = False
+    return request
+
+
+def test_gateway_rejects_incompatible_mixed_dp_before_compiling(tmp_path):
+    engine, planner, locked, _, sent = _mixed_routing_engine(
+        tmp_path, backend="guidance", gateway=True
+    )
+    request = _routing_request()
+
+    engine._lwd_admit_and_notify(request, locked)
+
+    assert planner.factory.calls == []
+    assert sent == []
+    assert request.request_id not in engine.scheduler._lwd_route
+    _, reason = engine._lwd_rejection_reasons[request.request_id]
+    assert "locked_backend=xgrammar" in reason
+    assert engine.aborts_queue.get_nowait() == [request.request_id]
+
+
+def test_direct_route_filters_incompatible_dp_and_sends_locked_backend(tmp_path):
+    engine, planner, locked, selected, sent = _mixed_routing_engine(
+        tmp_path, backend="guidance"
+    )
+    request = _routing_request()
+
+    engine._lwd_admit_and_notify(request)
+
+    assert engine.scheduler._lwd_route[request.request_id] == selected
+    assert planner.factory.calls[0][1] == "guidance"
+    assert sent == []
+    engine._lwd_mixed.pump()
+    assert sent[0][0] == engine._lwd_clouds[selected]
+    assert isinstance(sent[0][1], LwdGrammarChunkNotify)
+    assert sent[-1][0] == engine._lwd_clouds[selected]
+    assert isinstance(sent[-1][1], LwdRequestNotify)
+    assert sent[-1][1].structured_outputs.startswith("lgram_")
+    assert all(item[0] != engine._lwd_clouds[locked] for item in sent)

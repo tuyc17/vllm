@@ -98,6 +98,25 @@ def compile_regex_with_timeout(fn: Callable[[str], _T], pattern: str) -> _T:
         return result
 
 
+def _apply_grammar_bitmask_torch(
+    logits: torch.Tensor,
+    bitmask: torch.Tensor,
+    indices: list[int] | None,
+) -> None:
+    shifts = torch.arange(32, dtype=torch.int32, device=bitmask.device)
+    allowed = ((bitmask.unsqueeze(-1) >> shifts) & 1).bool().flatten(1)
+    if allowed.shape[1] < logits.shape[-1]:
+        raise ValueError("grammar bitmask does not cover the model vocabulary")
+    allowed = allowed[:, : logits.shape[-1]]
+    if indices is None:
+        logits.masked_fill_(~allowed, float("-inf"))
+        return
+    index_tensor = torch.as_tensor(indices, dtype=torch.long, device=logits.device)
+    selected = logits.index_select(0, index_tensor)
+    selected.masked_fill_(~allowed.index_select(0, index_tensor), float("-inf"))
+    logits.index_copy_(0, index_tensor, selected)
+
+
 def apply_grammar_bitmask(
     scheduler_output: SchedulerOutput,
     grammar_output: GrammarOutput,
@@ -166,6 +185,11 @@ def apply_grammar_bitmask(
     # we don't need to pass indices to the kernel,
     # since the bitmask is already aligned with the logits.
     skip_out_indices = len(out_indices) == logits.shape[0]
+
+    if not grammar_output.use_xgrammar_apply:
+        indices = None if skip_out_indices else out_indices
+        _apply_grammar_bitmask_torch(logits, grammar_bitmask, indices)
+        return
 
     if not logits.is_cpu:
         index_tensor = None

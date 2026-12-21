@@ -1,0 +1,216 @@
+# LWD Mixed Structured Output
+
+## 1. 范围与目标
+
+本文记录 `feature_ctrl.mixed_structured_output` 的 LWD 实现。社区统一使用
+**structured outputs** 表述该功能；本文中的约束解码指它的执行机制。
+
+边持有原始 prompt、原生 tokenizer 和混合词表的可信映射，负责请求级 grammar
+编译；云只接收 embeddings 和序列化 grammar，不知道原始 prompt。云使用魔改的
+xgrammar 或 LLGuidance 后端对混合 token id 施加 mask，边继续按现有 DOWN/token id
+协议重放云的采样结果。UP/DOWN 数据面和 token id 交换方式不变。
+
+实现覆盖 `lwd_cluster`、`edge_share`、静态/动态成员、有/无网关以及 runner V1/V2。
+默认关闭；关闭时沿用原生模型、tokenizer、词表和 structured outputs 流程。
+
+## 2. 离线产物与部署位置
+
+`mixed-tokenizer` 预生成的 deployment 至少包含运行时混合 tokenizer、可信字节映射和
+grammar profile。LWD 使用的目录布局为：
+
+```text
+<mixed_asset_dir>/
+├── runtime/mixed_tokenizer.json
+├── trusted/byte_permutation.json
+└── tokenizer/
+    ├── ...                       # MixedVllmTokenizer deployment
+    └── grammar_profile.json
+```
+
+| 内容 | 边 | 云 | 用途 |
+| --- | --- | --- | --- |
+| 原始模型 tokenizer | `model_config.tokenizer` 指向原目录 | 不需要原始文本 tokenizer | 边处理 prompt 和编译请求 |
+| `runtime/mixed_tokenizer.json` | 经 `mixed_asset_dir` 加载 | 包含在云 deployment 内 | 混合 token 运行时元数据 |
+| `trusted/byte_permutation.json` | 仅边加载 | 不下发到云 | 将可信约束编译为混合词表产物 |
+| `tokenizer/` deployment | 用于校验 profile | `model_config.tokenizer` 直接指向该目录 | 云构造 `MixedVllmTokenizer` 和后端 |
+| 请求级 `mgram_*`/`lgram_*` | 边按需编译 | 经控制面接收、按内容寻址缓存 | 云反序列化并执行 grammar |
+
+两端启动时都校验 deployment manifest、`grammar_profile.json` 的摘要及 profile id。
+边的产物写到 `VLLM_CACHE_ROOT/lwd_mixed_structured_output/<profile_id>/edge`；云缓存
+位于同一根目录下的 `<profile_id>/cloud`。云不依赖边侧路径，也不通过 `mixed_asset_dir`
+寻找产物。
+
+## 3. 配置
+
+在既有 LWD YAML 中增加：
+
+```yaml
+feature_ctrl:
+  mixed_structured_output: true
+  mixed_asset_dir: /opt/lwd/mixed       # 仅边需要；云可省略
+  mixed_grammar_wait_timeout_s: 30.0     # 可选，(0, 300] 秒
+```
+
+| 字段 | 默认值 | 约束 |
+| --- | --- | --- |
+| `mixed_structured_output` | `false` | 严格布尔值；控制两端能力和原生/mixed 请求路径 |
+| `mixed_asset_dir` | `null` | 开启后的边必需；必须是非空白字符串 |
+| `mixed_grammar_wait_timeout_s` | `30.0` | 严格浮点数，范围为 `(0, 300]`，覆盖编译、上传和云初始化等待 |
+
+`structured_outputs_config.backend` 保持原生配置，可取 `auto`、`xgrammar` 或
+`guidance`。显式后端在两端不一致时请求失败；`auto` 允许每个云 DP 独立锁到不同后端，
+所以部署可以出现 guidance-only DP，也可以让不同 DP 分别使用两个后端。
+
+建链握手携带 `mixed_structured_output` 能力。边开、云关会拒绝建链；云开、边关可以建链，
+体现云能力大于等于边。云开、边关时可以运行普通请求；该边若需要 structured outputs，
+必须开启 mixed 以生成云可执行的 handle。显式后端是否匹配由请求入口校验，不扩展握手
+字段。profile 是否一致由该连接的 CloudParams 校验，因为只有 mixed 请求需要该约束。
+
+两端都关闭功能时，新增字段不进入业务路径，普通 structured outputs 仍通过原有 JSON envelope
+传输，并由云的原生 tokenizer 和后端处理。
+
+## 4. DP 后端选择与锁
+
+唯一锁状态是云 DP 的 `StructuredOutputManager.backend_name`，与集中式原生行为一致；
+不按整个云实例建立第二把锁，也不在边建立全局锁。
+
+- 云未锁：边按原生 auto 或显式配置编译，云第一个成功初始化的 structured request
+  锁定该 DP 的后端。
+- 云已锁：边按该连接记忆的 `structured_output_locked_backend` 编译对应 handle。
+- 并发竞争：多个边同时选择不同后端时，先到并成功初始化者获胜；另一个请求直接失败，
+  错误包含 `locked_backend`，不重试、不切换云、不做跨边锁定协商。
+- 新 peer 注册或重新注册时，云读取当时的 DP 锁，并随一次 CloudParams 通知该 peer。
+  同一 peer 的重试 HELLO 不重复发送；锁后续变化不广播。
+- 云处理 `backend_locked` 错误时，边只更新该 `LwdConnectionId` 的记忆，供后续请求使用。
+
+## 5. 网关与无网关路由
+
+### 有网关
+
+网关沿用现有 `cloud_id + engine_index` 返回值，边将其解析为完整
+`LwdConnectionId(edge_id, cloud_id, dp_idx)`。mixed 不改网关 API，也不新增选云字段。
+
+网关指定的 DP 与已知后端、profile 或协议不兼容时，边在编译和上传前拒绝当前请求，
+不把请求发给云。边尚未收到锁状态不代表云一定未锁；若云实际状态已变化，云按请求级
+失败处理。
+
+### 无网关
+
+既有调度器选择候选云 DP 时增加请求级兼容性过滤：过滤协议/profile 不匹配及显式后端
+与已知锁冲突的连接，再执行原生 preferred/round-robin 选择。无兼容连接时直接失败。
+路由固定后，请求、artifact、RangeNotify、abort 和结果都沿用同一连接；发送后不 failover。
+
+`edge_share` 继续由 `_lwd_edge_id_of()` 区分逻辑边；兼容性状态按完整连接保存，不把
+不同边到同一云 DP 的状态混成路由字段。
+
+## 6. 消息与传输
+
+只新增两类业务消息，复用现有 ZMQ control plane、IO 线程、engine input queue 和
+engine-thread sender；不新增处理线程。
+
+| 消息/字段 | 方向 | 内容 | 必要性 |
+| --- | --- | --- | --- |
+| `LwdLinkHello/LwdLinkAccept.mixed_structured_output` | 双向握手 | 布尔能力 | 建链时拒绝边开云关 |
+| `LwdCloudParamsNotify.structured_output_protocol` | 云→边 | `mixed-grammar-handle-v1` | 请求格式能力协商 |
+| `structured_output_locked_backend` | 云→边 | 注册时的 DP 锁 | 边请求级跟随后端 |
+| `mixed_profile_id` | 云→边 | deployment profile id | 防止不同混合词表混用 |
+| `grammar_profile_sha256` | 云→边 | grammar profile 摘要 | 校验编译选项和产物约定 |
+| `LwdRequestNotify.structured_outputs` | 边→云 | 原生 envelope 或 raw handle | 复用现有请求字段，无冗余副本 |
+| `LwdGrammarChunkNotify` | 边→云 | `handle,index,total_bytes,data` | 仅冷 artifact 的有序可靠上传 |
+| `LwdGrammarStatusNotify` | 云→边 | 请求 id、nonce、错误、锁 | 放行 grammar 或失败当前请求 |
+
+handle 严格为 `mgram_<64位小写SHA-256>` 或 `lgram_<64位小写SHA-256>`，分别表示
+xgrammar 和 guidance。摘要覆盖实际文件字节。raw handle 不使用 JSON 包装，不额外传
+`backend`；后端、cache key 和完整性校验都来自 handle。
+
+现有 msgspec 固定字段负责协议语义，`extra` 只保留扩展点；当前 mixed 控制消息没有把
+必需语义藏在动态字段里。原生版本校验和 capability fence 继续负责跨版本拒绝。老版本
+无法识别新增 tagged message 时按未知消息处理，不尝试降级成另一条 mixed 协议；关闭
+mixed 的既有部署不需要发送这些消息。
+
+## 7. 请求时序
+
+```mermaid
+sequenceDiagram
+    participant G as Gateway (optional)
+    participant E as Edge Engine
+    participant C as Cloud DP Engine
+    participant B as StructuredOutputManager
+
+    C->>E: CloudParams(protocol, profile, lock snapshot) on peer registration
+    E->>G: Existing activation/probe, if gateway enabled
+    G-->>E: Existing cloud_id + engine_index
+    E->>E: Validate/filter route; compile trusted grammar to handle + bytes
+    alt Artifact is not known on this connection
+        loop Bounded, fair chunk pump with sender backpressure
+            E->>C: LwdGrammarChunkNotify
+        end
+    end
+    E->>C: Existing LwdRequestNotify(structured_outputs=raw handle)
+    C->>C: Reassemble, SHA-256 check, atomic publish and request pin
+    C->>B: Native grammar_init(serialized handle)
+    alt DP backend conflict, missing handle or compile failure
+        C-->>E: GrammarStatus(error_code, locked_backend, error)
+        E->>E: Fail only this request
+    else Grammar is ready
+        C-->>E: GrammarStatus(ready)
+        E->>C: Existing RangeNotify + embedding UP traffic
+        loop Cloud decode and edge replay
+            C->>B: Fill grammar mask without modifying rank raw logits
+            C-->>E: Existing DOWN token ids / C2E metadata
+        end
+    end
+```
+
+所有 chunk 入队后才发送 RequestNotify。chunk pump 有每步预算并在请求间公平轮转；
+发送队列背压只暂停当前进度。RequestNotify 自身遇到背压时只重试 RequestNotify，
+不重复发送已经完成的 chunks。
+
+同一连接首次看到 handle 时上传 raw bytes；之后命中边侧 `(connection, handle)` 记忆时
+只发送 handle。没有压缩/解压阶段，冷请求的代价是实际 artifact 大小和分片开销，热请求
+增加的是定长 handle 及一次 ready/error 状态消息。具体模型和后端的冷产物大小及网络
+耗时必须在目标环境测量，不在本文给出未实测的性能结论。
+
+## 8. 云端加载与混合 batch
+
+云收到 chunk 后只投现有 input queue；engine 线程校验 handle、要求 chunk 连续，校验
+SHA-256，并通过临时文件、`fsync` 和 `os.replace` 原子发布。非法 chunk 被丢弃并记录，
+不调用全局 `_lwd_fail()`。
+
+RequestNotify 到达后按连接和请求 pin artifact，重建只含
+`serialized_grammar_handle` 的 `StructuredOutputsParams`，然后进入原生
+`StructuredOutputManager.grammar_init()`。后端只接受与自身匹配的 handle；编译可用
+线程或 mixed-tokenizer 进程隔离实现。Future 完成和 `poll_ready()` 后才返回 ready。
+
+调度器对每条请求独立检查 remote grammar 状态。未 ready 的 mixed 请求停留在
+`WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR`，普通请求和已 ready 请求继续组成原有 batch；
+不存在整批等待某一 grammar 的全局闸门。native GrammarOutput 只包含本步需要 mask 的
+请求，其他请求使用完整 mask。超时、abort、请求结束都会取消本地 Future/晚到结果并
+释放云 pin；晚到或 nonce 不匹配的 ready/error 不再改变请求状态。
+
+通用 V2 和 Ascend V2 的结构化 step 在 mask 前复制 raw logits，使原位 bitmask 不污染
+rank/logits 重放；普通 step 不增加这次复制。Ascend 不另建共享后端锁，直接复用主线
+manager 的 per-DP 状态。
+
+## 9. 缓存、失败与版本边界
+
+云 artifact 默认限制：单文件 16 MiB、在途重组 32 MiB、未 pin LRU cache 256 MiB。
+正在服务请求的 pin 不参与淘汰；release/连接清理后允许淘汰。连接重新注册会清除边侧
+该连接的已知 handle，云侧也清理对应连接的重组和 pin 状态。
+
+云重启或 cache 淘汰后收到未知 handle，返回 `missing_handle` 并失败当前请求，不触发
+边重传。显式/锁定后端冲突返回 `backend_mismatch` 或 `backend_locked`，摘要或结构错误
+返回 `invalid_artifact`，编译异常返回 `compile_error`。这些错误只清理对应请求，不终止
+其他请求或整个云 DP；既有传输、认证和引擎不变量错误仍按原有范围处理。
+
+## 10. 重放一致性与验证边界
+
+边云一致性的必要条件是：相同混合 profile 和 grammar 字节、与 handle 一致的后端、
+相同 EOS/stop 和 reasoning 状态、相同调度/rollback 语义，以及不被 mask 修改的原始
+logits。边只重放云选出的 token id，因此 grammar 在云侧执行；边不另跑一次可能产生
+不同状态的 grammar 采样。
+
+当前验证以 Windows CPU 单元测试为主，覆盖配置、握手、消息编解码、DP 锁、编译/上传、
+ready/error、路由、生命周期和 raw logits 隔离。真实边云 E2E、真实模型的两种后端输出
+一致性、冷 artifact 网络耗时，以及 Ascend 910B/C 的 V1/V2、UCX/host、prefix、abort
+和混合负载仍需在目标环境验证。

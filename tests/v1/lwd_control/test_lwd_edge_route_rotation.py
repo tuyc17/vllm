@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from vllm.config.lwd.topology import LwdConnectionId
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_cloud_dp_account import (
     LwdCloudDpAccount,
@@ -32,6 +34,7 @@ def _scheduler(edge_id: int) -> LwdEdgeScheduler:
     scheduler._lwd_edge_share = False
     scheduler._lwd_instance_id = edge_id
     scheduler._lwd_route = {}
+    scheduler._lwd_silent_routes = frozenset()
     return scheduler
 
 
@@ -52,3 +55,21 @@ def test_route_tie_continues_after_the_last_served_connection() -> None:
     scheduler._lwd_last_engine = 1  # cloud 0, dp 1 served last
     routed = scheduler._lwd_route_request("req", 1)
     assert routed == LwdConnectionId(1, 1, 0)
+
+
+def test_route_filters_incompatible_mixed_cloud_dps() -> None:
+    scheduler = _scheduler(0)
+    compatible = LwdConnectionId(0, 1, 1)
+
+    routed = scheduler._lwd_route_request(
+        "req",
+        0,
+        preferred=LwdConnectionId(0, 0, 0),
+        candidate_filter=lambda connection: connection == compatible,
+    )
+
+    assert routed == compatible
+    with pytest.raises(RuntimeError, match="no compatible cloud connection"):
+        scheduler._lwd_route_request(
+            "other", 0, candidate_filter=lambda _connection: False
+        )

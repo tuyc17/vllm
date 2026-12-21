@@ -56,6 +56,7 @@ class StructuredOutputManager:
         # currently we support only one backend per engine
         # This is a known limitation
         self.backend_name: str | None = None
+        self._mixed_grammar_wait_timeout_s: float | None = None
         # We only store the class of the reasoner in the manager.
         # The parser instance is request-scoped because some reasoning parsers
         # depend on per-request chat-template kwargs.
@@ -94,9 +95,21 @@ class StructuredOutputManager:
             # of CPUs.
             max_workers = max(1, (multiprocessing.cpu_count() + 1) // 2)
             self.executor = ThreadPoolExecutor(max_workers=max_workers)
-            self.tokenizer = cached_tokenizer_from_config(
-                model_config=self.vllm_config.model_config
-            )
+            lwd_config = self.vllm_config.lwd_config
+            if (
+                lwd_config is not None
+                and lwd_config.role == "cloud"
+                and lwd_config.topology.feature_ctrl.mixed_structured_output
+            ):
+                from mixed_tokenizer.vllm_tokenizer import MixedVllmTokenizer
+
+                self.tokenizer = MixedVllmTokenizer.from_pretrained(
+                    self.vllm_config.model_config.tokenizer
+                )
+            else:
+                self.tokenizer = cached_tokenizer_from_config(
+                    model_config=self.vllm_config.model_config
+                )
             reasoning_parser_plugin = (
                 self.vllm_config.structured_outputs_config.reasoning_parser_plugin
             )
@@ -114,6 +127,14 @@ class StructuredOutputManager:
         self.enable_in_reasoning = (
             self.vllm_config.structured_outputs_config.enable_in_reasoning
         )
+
+    @property
+    def locked_backend(self) -> str | None:
+        return self.backend_name
+
+    @property
+    def use_xgrammar_apply(self) -> bool:
+        return not getattr(self.backend, "_mixed_byte_mode", False)
 
     def _get_reasoner(self, request: "Request") -> "ReasoningParser | None":
         structured_req = request.structured_output_request
@@ -144,7 +165,8 @@ class StructuredOutputManager:
             raise VLLMValidationError(
                 "Structured output processing only supports one backend per engine. "
                 f"The engine is already using '{self.backend_name}', but this "
-                f"request resolved to '{request_backend}'. Configure "
+                f"request resolved to '{request_backend}'. "
+                f"locked_backend={self.backend_name}. Configure "
                 "`structured_outputs_config.backend` explicitly or use schemas "
                 "supported by the initialized backend."
             )
@@ -191,6 +213,18 @@ class StructuredOutputManager:
                     f"Unsupported structured output backend: {request_backend}"
                 )
             self.backend_name = request_backend
+
+        if structured_outputs.serialized_grammar_handle is not None:
+            if self._mixed_grammar_wait_timeout_s is None:
+                lwd_config = self.vllm_config.lwd_config
+                self._mixed_grammar_wait_timeout_s = (
+                    30.0
+                    if lwd_config is None
+                    else lwd_config.topology.feature_ctrl.mixed_grammar_wait_timeout_s
+                )
+            request.structured_output_request.arm_grammar_wait_deadline(
+                self._mixed_grammar_wait_timeout_s
+            )
 
         grammar: Future[StructuredOutputGrammar] | StructuredOutputGrammar
         if self._use_async_grammar_compilation:

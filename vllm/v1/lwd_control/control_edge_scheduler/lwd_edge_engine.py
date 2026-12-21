@@ -79,6 +79,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdCloudParamsNotify,
     LwdEdgeToCloudMessage,
     LwdExtra,
+    LwdGrammarStatusNotify,
     LwdMessage,
     LwdPrefixReadyNotify,
     LwdRangeNotify,
@@ -100,6 +101,11 @@ from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_edge_runtime import (
     lwd_start_edge_discovery,
 )
 from vllm.v1.lwd_control.lwd_exceptions import LwdTransferFailedError
+from vllm.v1.lwd_control.lwd_mixed.lwd_edge_mixed import LwdEdgeMixedGrammar
+from vllm.v1.lwd_control.lwd_mixed.lwd_trusted_planner import (
+    LwdMixedGrammarError,
+    LwdTrustedGrammarPlanner,
+)
 from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.request import Request
 
@@ -178,6 +184,13 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             else None
         )
         self._lwd_cloud_params: dict[LwdConnectionId, LwdCloudParamsNotify] = {}
+        self._lwd_mixed: LwdEdgeMixedGrammar | None = None
+        if self.lwd_config.topology.feature_ctrl.mixed_structured_output:
+            self._lwd_mixed = LwdEdgeMixedGrammar(
+                planner=LwdTrustedGrammarPlanner.from_config(self.vllm_config),
+                cloud_params=self._lwd_cloud_params,
+                send=self._lwd_try_send,
+            )
         gateway = self.lwd_config.topology.gateway
         lwd_file_logger.info(
             "[LWD] coordination mode=%s gateway_url=%s",
@@ -197,6 +210,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self.scheduler.lwd_has_pending = lambda: (
             self._lwd_probe_manager.pending
             or bool(self._lwd_prefix_control and self._lwd_prefix_control.pending)
+            or bool(self._lwd_mixed and self._lwd_mixed.pending)
         )
         self._lwd_cloud_params_received = threading.Event()
         # Liveness is owned by LwdHeartbeatMonitor, created BEFORE the
@@ -545,6 +559,8 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             return True
         if isinstance(msg, LwdCloudParamsNotify):
             connection = self._lwd_connection_of(peer)
+            if self._lwd_mixed is not None:
+                self._lwd_mixed.clear_connection(connection)
             self._lwd_cloud_params[connection] = msg
             # Elastic partial start: a cloud that started after the edge
             # adopts here — the periodic HELLO kept its handshake alive
@@ -560,6 +576,13 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                         LwdEdgeParamsReady.from_connection_id(connection),
                     )
                 )
+            return True
+        if isinstance(msg, LwdGrammarStatusNotify):
+            connection = self._lwd_connection_of(peer)
+            self._lwd_heartbeat.note_activity(connection)
+            self.input_queue.put_nowait(
+                (EngineCoreRequestType.WAKEUP, (connection, msg))
+            )
             return True
         if isinstance(msg, (LwdPrefixReadyNotify, LwdRefillNotify)):
             self._lwd_heartbeat.note_activity(self._lwd_connection_of(peer))
@@ -678,6 +701,20 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             "retries (cloud stalled or gone?)"
         )
 
+    def _lwd_try_send(
+        self,
+        connection: LwdConnectionId,
+        message: LwdEdgeToCloudMessage,
+        extra: LwdExtra | None = None,
+    ) -> bool:
+        cloud = self._lwd_clouds.get(connection)
+        if cloud is None:
+            return False
+        try:
+            return self._lwd_send(cloud, message, extra=extra)
+        except LwdPeerNotRegisteredError:
+            return False
+
     # ------------------------------------------------------------------ #
     # Engine interface overrides                                         #
     # ------------------------------------------------------------------ #
@@ -696,6 +733,22 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                     "[LWD] prefill-only mode does not support sampling "
                     f"param(s) {', '.join(unsupported)}"
                 )
+        if (
+            params is not None
+            and params.structured_outputs is not None
+            and self.lwd_config.topology.feature_ctrl.mixed_structured_output
+        ):
+            if self.mm_receiver_cache is not None and request.mm_features:
+                request.mm_features = self.mm_receiver_cache.get_and_update_features(
+                    request.mm_features
+                )
+            req = Request.from_engine_core_request(request, self.request_block_hasher)
+            structured = req.structured_output_request
+            assert structured is not None
+            structured.wait_for_remote_grammar(
+                self.lwd_config.topology.feature_ctrl.mixed_grammar_wait_timeout_s
+            )
+            return req, request.current_wave
         return super().preprocess_add_request(request)
 
     def _handle_request_validation_error(
@@ -786,8 +839,33 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             # gate here; the primary check remains at the add_request entry.
             self._lwd_reject_after_enqueue(request, gate_reason)
             return
+        mixed = self._lwd_mixed
+        structured = getattr(request, "structured_output_request", None)
+        use_mixed = bool(
+            mixed is not None
+            and structured is not None
+            and structured.uses_remote_grammar
+        )
+
+        def compatible(connection: LwdConnectionId) -> bool:
+            assert mixed is not None
+            try:
+                mixed.validate_cloud(connection)
+            except LwdMixedGrammarError:
+                return False
+            return True
+
         try:
-            dp_idx = self.scheduler.lwd_admit_request(request, preferred)
+            if (
+                use_mixed
+                and mixed is not None
+                and preferred is not None
+                and isinstance(self._lwd_probe_manager, LwdGatewayActivationManager)
+            ):
+                mixed.validate_cloud(preferred)
+            dp_idx = self.scheduler.lwd_admit_request(
+                request, preferred, candidate_filter=compatible if use_mixed else None
+            )
             # The one line that answers "which cloud did this request go to":
             # routed-connection vs preferred-connection contrast exposes a
             # dropped probe preference (None = round-robin/scoring decided).
@@ -804,16 +882,28 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                     request, f"cloud unavailable ({dp_idx} not adopted yet)"
                 )
                 return
+            planned = None
+            if use_mixed:
+                assert mixed is not None
+                planned = mixed.prepare(request, dp_idx)
             client = self._lwd_coord_clients.get(dp_idx)
             if client is not None:
                 client.send_first_req()
-            self._lwd_notify_request(dp_idx, request)
+            if planned is None:
+                self._lwd_notify_request(dp_idx, request)
+            else:
+                self._lwd_notify_request(dp_idx, request, mixed_payload=planned.payload)
             self._lwd_probe_manager.mark_admitted(
                 request.request_id, getattr(request, "lwd_prefix_nonce", 0)
             )
-        except Exception:
+        except Exception as exc:
             self._lwd_probe_manager.abort(request.request_id)
             self.scheduler.lwd_edge_cancel_admission(request.request_id)
+            if use_mixed and isinstance(exc, (LwdMixedGrammarError, RuntimeError)):
+                assert mixed is not None
+                mixed.cancel(request.request_id)
+                self._lwd_reject_after_enqueue(request, str(exc))
+                return
             raise
 
     def _lwd_enqueue_request(self, request: Request) -> None:
@@ -843,6 +933,17 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             request, (LwdEdgeCommand, LwdEdgeParamsReady)
         ):
             self._lwd_handle_dynamic_event(request)
+            return
+        if (
+            request_type == EngineCoreRequestType.WAKEUP
+            and isinstance(request, tuple)
+            and len(request) == 2
+            and isinstance(request[0], LwdConnectionId)
+            and isinstance(request[1], LwdGrammarStatusNotify)
+        ):
+            mixed = getattr(self, "_lwd_mixed", None)
+            if mixed is not None:
+                mixed.handle_status(*request, self.scheduler.requests)
             return
         control = getattr(self, "_lwd_prefix_control", None)
         if control is not None and control.handle_client_request(request_type, request):
@@ -1058,6 +1159,8 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         self._lwd_poll_dynamic_connections()
         self._lwd_drain_probe_completions()
+        if self._lwd_mixed is not None:
+            self._lwd_mixed.pump()
         return super().step()
 
     def step_with_batch_queue(
@@ -1066,6 +1169,8 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self._lwd_poll_dynamic_connections()
         self._lwd_drain_probe_completions()
         self._lwd_heartbeat.sweep()
+        if self._lwd_mixed is not None:
+            self._lwd_mixed.pump()
         try:
             return super().step_with_batch_queue()
         except LwdTransferFailedError as failure:
@@ -1181,6 +1286,8 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         for request_id in request_ids:
             self._lwd_probe_manager.abort(request_id)
             self._lwd_probe_chains.pop(request_id, None)
+            if self._lwd_mixed is not None:
+                self._lwd_mixed.cancel(request_id)
         routed_aborts = self.scheduler.lwd_edge_abort(request_ids)
         for dp_idx, request_id in routed_aborts:
             if dp_idx in self._lwd_heartbeat.frozen_silent_routes():
@@ -1205,7 +1312,13 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             if rejection is not None:
                 self._lwd_send_rejection(request_id, *rejection)
 
-    def _lwd_notify_request(self, dp_idx: LwdConnectionId, request: Request) -> None:
+    def _lwd_notify_request(
+        self,
+        dp_idx: LwdConnectionId,
+        request: Request,
+        *,
+        mixed_payload: bytes | None = None,
+    ) -> None:
         """Announce the request to one cloud DP rank, packing the sampling
         fields from the shared table."""
         sampling_params = request.sampling_params
@@ -1265,7 +1378,20 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             reasoning_parser_kwargs=reasoning_parser_kwargs,
             **values,
         )
+        if (
+            self._lwd_mixed is not None
+            and structured_req is not None
+            and structured_req.uses_remote_grammar
+        ):
+            if mixed_payload is None:
+                raise LwdMixedGrammarError(
+                    "invalid_artifact", "mixed request has no compiled artifact"
+                )
+            self._lwd_mixed.submit(request, dp_idx, mixed_payload, notify, extra)
+            return
         self._lwd_send_to_cloud(dp_idx, notify, extra=extra)
 
     def _lwd_finish_request(self, request: Request) -> None:
         self._lwd_probe_chains.pop(request.request_id, None)
+        if self._lwd_mixed is not None:
+            self._lwd_mixed.cancel(request.request_id)

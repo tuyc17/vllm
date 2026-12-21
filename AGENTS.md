@@ -47,6 +47,7 @@ LWD (Layerwise Disaggregated) 是基于 vLLM v1 引擎的边云分布式推理�
 - `control_scheduler/lwd_base_engine.py` 与 `lwd_comm/`：engine/worker runner_kind 一致性检查及边云握手版本校验；缺省按 V1 处理，V1/V2 不混用。
 - 正式接口：`ModelState.compute_sample_logits()`/`capture_sample_logits()` 统一 logits 计算与捕获；runner 通过 `create_model_state()`、`create_speculator()` 和 state 类型映射选择实现，模型专用 state 优先，原生工厂不判断 `lwd_config`；异步输出通过 `AsyncModelRunnerOutput.get_model_runner_output()` 获取内部对象，EP fault 查询保持原生行为。
 - 当前状态：聚焦 CPU UT 已覆盖核心行为；新主线 910B/C 上的 eager/PIECEWISE/FULL、MTP、多连接、UCX/host 与 prefix/abort 场景尚未完成验证。设计见 `docs/design/lwd_model_runner_v2.md`。进入 PR 前必须补 RFC issue，暂不宣称新主线已支持 MRV2。
+- **Mixed structured outputs**: `feature_ctrl.mixed_structured_output` 默认关闭；`lwd_mixed/` 的边 planner 持有原 tokenizer 和可信映射，按目标云 DP 的锁编译请求级 artifact，云只接收内容寻址的 `mgram_*`/`lgram_*`。CloudParams 在新 peer 注册时携带协议、profile 和当时的 per-DP 锁；锁事实源仍是原生 `StructuredOutputManager.backend_name`，不另设跨 DP 锁。artifact chunk/status 复用既有 IO、engine input queue 与 sender；冷请求传 raw bytes，热请求传 handle，missing handle 直接失败且不重传。普通与未 ready mixed 请求在调度器中独立门控；V2 structured step 的 raw logits 在 mask 前 clone。边资产布局和云 tokenizer deployment 路径不同，详见 `docs/design/lwd_mixed_structured_output.md`；真实边云与 NPU 一致性尚未验证。
 
 ## LWD 命名约定 (团队规范 7.5 的细化)
 

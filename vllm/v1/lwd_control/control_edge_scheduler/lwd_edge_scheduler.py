@@ -346,6 +346,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         request_id: str,
         edge_id: int | str,
         preferred: LwdConnectionId | None = None,
+        candidate_filter: Callable[[LwdConnectionId], bool] | None = None,
     ) -> LwdConnectionId:
         """Pick and pin the target connection for the requesting edge. Only
         connections originating at edge_id are candidates (the shared
@@ -378,6 +379,17 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         }
         if healthy:
             candidates = healthy
+        if candidate_filter is not None:
+            candidates = {
+                connection_id: account
+                for connection_id, account in candidates.items()
+                if candidate_filter(connection_id)
+            }
+            if not candidates:
+                raise RuntimeError(
+                    f"[LWD] no compatible cloud connection for edge_id={edge_id} "
+                    f"(request {request_id})"
+                )
         if preferred is not None and preferred not in candidates:
             # The probe produced a preference the router cannot honor: the
             # connection is not a serviceable routing candidate (data-plane
@@ -764,7 +776,11 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         if request.status != RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
             return True
         structured = request.structured_output_request
-        return bool(structured and structured.grammar)
+        if structured is None:
+            return False
+        if structured.uses_remote_grammar:
+            return structured.is_grammar_ready
+        return bool(structured.grammar)
 
     def _lwd_pick_prefill_batch(
         self, dp_idx: LwdConnectionId
@@ -910,7 +926,10 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         )
 
     def lwd_admit_request(
-        self, request: Request, preferred: LwdConnectionId | None = None
+        self,
+        request: Request,
+        preferred: LwdConnectionId | None = None,
+        candidate_filter: Callable[[LwdConnectionId], bool] | None = None,
     ) -> LwdConnectionId:
         """Scheduler-local half of request admission: mode boundary
         validation, model-family metadata precomputation and routing.
@@ -921,7 +940,10 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         self._lwd_validate_request(request)
         self.lwd_model_family.admit(request)
         return self._lwd_route_request(
-            request.request_id, self._lwd_edge_id_of(request), preferred
+            request.request_id,
+            self._lwd_edge_id_of(request),
+            preferred,
+            candidate_filter,
         )
 
     def lwd_edge_prefix_ready(

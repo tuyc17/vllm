@@ -5,6 +5,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import Event
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -16,6 +17,7 @@ from vllm.config import (
     StructuredOutputsConfig,
     VllmConfig,
 )
+from vllm.config.lwd import LwdConfig, LwdTopology
 from vllm.config.model import ModelConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.structured_outputs import StructuredOutputsBackend
@@ -94,6 +96,25 @@ class MockEngineReasoner(ParserEngineReasoningAdapter):
             if token in self.reasoning_end_token_ids:
                 return ReasoningEnd(offset, token == self.marker)
         return ReasoningEnd(len(token_ids), False)
+
+
+def test_locked_backend_is_scoped_to_each_manager(tokenizer):
+    first, _ = _build_harness(
+        tokenizer, "xgrammar", use_reasoner=False, num_spec_tokens=0
+    )
+    second, _ = _build_harness(
+        tokenizer, "guidance", use_reasoner=False, num_spec_tokens=0
+    )
+
+    assert first.locked_backend == "xgrammar"
+    assert second.locked_backend == "guidance"
+    assert first.use_xgrammar_apply is True
+    assert second.use_xgrammar_apply is True
+
+    assert first.backend is not None
+    cast(Any, first.backend)._mixed_byte_mode = True
+    assert first.use_xgrammar_apply is False
+    assert second.use_xgrammar_apply is True
 
 
 def _single_token(tokenizer, text: str) -> int:
@@ -787,3 +808,100 @@ def test_clear_backend_without_grammar(skip_tokenizer_init, max_num_seqs):
     for executor in executors:
         with pytest.raises(RuntimeError, match="cannot schedule new futures"):
             executor.submit(int, 0)
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("mixed_cloud", [False, True])
+def test_lwd_mixed_cloud_loads_deployment_tokenizer(monkeypatch, mixed_cloud):
+    from mixed_tokenizer.vllm_tokenizer import MixedVllmTokenizer
+
+    native_calls = []
+    mixed_calls = []
+
+    def load_native_tokenizer(**kwargs):
+        native_calls.append(kwargs)
+        return "native-tokenizer"
+
+    def load_mixed_tokenizer(cls, path):
+        mixed_calls.append(path)
+        return "mixed-tokenizer"
+
+    monkeypatch.setattr(
+        "vllm.v1.structured_output.cached_tokenizer_from_config",
+        load_native_tokenizer,
+    )
+    monkeypatch.setattr(
+        MixedVllmTokenizer,
+        "from_pretrained",
+        classmethod(load_mixed_tokenizer),
+    )
+    config = VllmConfig(
+        model_config=ModelConfig(tokenizer="mixed-deployment"),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    if mixed_cloud:
+        topology = LwdTopology.from_dict(
+            {
+                "deployment": {
+                    "scene": "lwd_cluster",
+                    "hccl_world_size": 2,
+                    "edges_num": 1,
+                    "clouds_num": 1,
+                },
+                "feature_ctrl": {"mixed_structured_output": True},
+                "edges": [
+                    {"id": 0, "dp": [{"dp_idx": 0, "addr": "10.0.0.1", "ranks": [0]}]}
+                ],
+                "clouds": [
+                    {
+                        "id": 0,
+                        "dp": [
+                            {
+                                "dp_idx": 0,
+                                "addr": "10.0.0.2",
+                                "ranks": [1],
+                                "ctrl_port": 6000,
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+        config.lwd_config = LwdConfig.from_topology("test.yaml", "cloud", 0, topology)
+
+    manager = StructuredOutputManager(config)
+    try:
+        assert manager.tokenizer == (
+            "mixed-tokenizer" if mixed_cloud else "native-tokenizer"
+        )
+        assert mixed_calls == (["mixed-deployment"] if mixed_cloud else [])
+        assert len(native_calls) == int(not mixed_cloud)
+    finally:
+        manager.clear_backend()
+
+
+def test_dp_backend_lock_rejects_only_conflicting_request(tokenizer):
+    from vllm.exceptions import VLLMValidationError
+
+    manager, _ = _build_harness(
+        tokenizer, "xgrammar", use_reasoner=False, num_spec_tokens=0
+    )
+    params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(json=JSON_SCHEMA)
+    )
+    assert params.structured_outputs is not None
+    params.structured_outputs._backend = "guidance"
+    params.update_from_generation_config({}, tokenizer.eos_token_id)
+    request = Request(
+        request_id="conflicting-guidance",
+        prompt_token_ids=[],
+        sampling_params=params,
+        pooling_params=None,
+    )
+
+    with pytest.raises(VLLMValidationError, match="locked_backend=xgrammar"):
+        manager.grammar_init(request)
+
+    assert manager.locked_backend == "xgrammar"
+    assert request.structured_output_request is not None
+    assert request.structured_output_request.grammar is None

@@ -67,6 +67,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_control_plane import (
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import unwrap_req_id, wrap_req_id
 from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
+    LWD_MIXED_STRUCTURED_OUTPUT_PROTOCOL,
     LWD_SAMPLING_DEFAULTS,
     LwdAbortNotify,
     LwdC2eNotify,
@@ -75,6 +76,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdCloudToEdgeMessage,
     LwdEdgeToCloudMessage,
     LwdExtra,
+    LwdGrammarChunkNotify,
     LwdMessage,
     LwdPrefixReadyNotify,
     LwdRangeNotify,
@@ -86,6 +88,10 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
 )
 from vllm.v1.lwd_control.lwd_control_diag import LwdControlDiag
 from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_protocol import LwdConnectionKey
+from vllm.v1.lwd_control.lwd_mixed.lwd_cloud_mixed import LwdCloudMixedGrammar
+from vllm.v1.lwd_control.lwd_mixed.lwd_grammar_artifacts import (
+    LwdGrammarArtifactError,
+)
 from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.request import Request
 
@@ -339,6 +345,11 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             ).start()
         self._lwd_cloud_conc_last_log = 0.0
         sched_config = self.vllm_config.scheduler_config
+        self._lwd_mixed = None
+        if self.lwd_config.topology.feature_ctrl.mixed_structured_output:
+            self._lwd_mixed = LwdCloudMixedGrammar.from_config(
+                self.vllm_config, self.structured_output_manager
+            )
         # Scheduling limits are checked by the edge. The coordinator address
         # lets the edge
         # trigger the first DP wave; its published host may not be routable
@@ -355,6 +366,17 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             prefix_use_eagle=self._lwd_prefix_state.use_eagle,
             prefix_hash_block_size=prefix_hash_block_size,
             prefix_replay_tokens=getattr(self.scheduler, "prefix_replay_tokens", 0),
+            structured_output_protocol=(
+                LWD_MIXED_STRUCTURED_OUTPUT_PROTOCOL
+                if self._lwd_mixed is not None
+                else ""
+            ),
+            mixed_profile_id=(
+                "" if self._lwd_mixed is None else self._lwd_mixed.profile_id
+            ),
+            grammar_profile_sha256=(
+                "" if self._lwd_mixed is None else self._lwd_mixed.profile_sha256
+            ),
         )
         self._lwd_register_recv_hint()
         # Business messages are handed to the engine input queue. Request,
@@ -446,7 +468,15 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         # the reset cannot fire on a mere link blip.)
         self._lwd_ledger.latest_seqnos.pop(connection, None)
         self._lwd_ledger.pending_seqnos.pop(connection, None)
-        self._lwd_send_until_queued(peer, self._lwd_cloud_params)
+        cloud_params = self._lwd_cloud_params
+        if self._lwd_mixed is not None:
+            cloud_params = msgspec.structs.replace(
+                cloud_params,
+                structured_output_locked_backend=(
+                    self.structured_output_manager.locked_backend or ""
+                ),
+            )
+        self._lwd_send_until_queued(peer, cloud_params)
         if self._lwd_membership_runtime is not None:
             self._lwd_membership_runtime.note_registered(
                 LwdConnectionKey(
@@ -680,6 +710,11 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self, peer: LwdPeer, msg: LwdMessage, extra: LwdExtra
     ) -> bool:
         """IO thread: preserve order and hand business messages to the engine."""
+        if isinstance(msg, LwdGrammarChunkNotify) and self._lwd_mixed is not None:
+            self.input_queue.put_nowait(
+                (EngineCoreRequestType.WAKEUP, (peer, msg, extra))
+            )
+            return True
         if not isinstance(
             msg,
             (
@@ -730,6 +765,23 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             getattr(msg, "seqno", "-"),
         )
         connection_id = self._lwd_connection_of(peer)
+        mixed: LwdCloudMixedGrammar | None = getattr(self, "_lwd_mixed", None)
+        if isinstance(msg, LwdGrammarChunkNotify):
+            assert mixed is not None
+            try:
+                mixed.accept_chunk(
+                    str(connection_id),
+                    msg.handle,
+                    msg.index,
+                    msg.total_bytes,
+                    msg.data,
+                )
+            except (LwdGrammarArtifactError, ValueError):
+                lwd_logger.exception(
+                    "[LWD][cloud] discarded invalid mixed grammar chunk handle=%s",
+                    msg.handle,
+                )
+            return
         if (
             self._lwd_membership_runtime is not None
             and not isinstance(msg, LwdAbortNotify)
@@ -770,7 +822,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         if isinstance(msg, LwdRequestNotify):
             self._lwd_ledger.retired_routes.pop(canonical_id, None)
             self._lwd_ledger.request_routes[canonical_id] = peer
-            self._lwd_handle_request_notify(msg, extra)
+            self._lwd_handle_request_notify(msg, extra, peer=peer)
         else:
             self._lwd_handle_abort_notify(msg)
 
@@ -1021,20 +1073,55 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         )
 
     def _lwd_handle_request_notify(
-        self, notify: LwdRequestNotify, extra: LwdExtra
+        self,
+        notify: LwdRequestNotify,
+        extra: LwdExtra,
+        *,
+        peer: LwdPeer | None = None,
     ) -> None:
         request_id = notify.request_id
-        self._lwd_ledger.prompt_lens[request_id] = notify.num_prompt_tokens
-        # Zero is a real generation nonce, not an absent value. Always replace
-        # the previous generation before any ERROR/abort path reads the ledger.
-        self._lwd_ledger.request_nonces[request_id] = notify.prefix_nonce
-        request = self._lwd_build_request(notify, extra)
-        if request.use_structured_output:
-            # This path constructs Request directly and therefore bypasses
-            # EngineCore.preprocess_add_request, the native grammar-init hook;
-            # without this explicit init the request would sit in
-            # WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR forever with no error.
-            self.structured_output_manager.grammar_init(request)
+        mixed: LwdCloudMixedGrammar | None = getattr(self, "_lwd_mixed", None)
+        use_mixed = mixed is not None and bool(notify.structured_outputs)
+        try:
+            if use_mixed:
+                assert peer is not None
+                assert mixed is not None
+                mixed.pin(
+                    request_id,
+                    notify.structured_outputs,
+                    str(self._lwd_connection_of(peer)),
+                )
+            self._lwd_ledger.prompt_lens[request_id] = notify.num_prompt_tokens
+            # Zero is a real generation nonce, not an absent value. Always replace
+            # the previous generation before any ERROR/abort path reads the ledger.
+            self._lwd_ledger.request_nonces[request_id] = notify.prefix_nonce
+            request = self._lwd_build_request(notify, extra)
+            if request.use_structured_output:
+                # This path constructs Request directly and therefore bypasses
+                # EngineCore.preprocess_add_request, the native grammar-init hook;
+                # without this explicit init the request would sit in
+                # WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR forever with no error.
+                self.structured_output_manager.grammar_init(request)
+        except Exception as exc:
+            if not use_mixed:
+                raise
+            assert mixed is not None
+            mixed.release(request_id)
+            self._lwd_ledger.prompt_lens.pop(request_id, None)
+            self._lwd_ledger.request_nonces.pop(request_id, None)
+            self._lwd_ledger.request_routes.pop(request_id, None)
+            if peer is None:
+                raise
+            assert mixed is not None
+            self._lwd_send_until_queued(peer, mixed.status(notify, error=exc))
+            lwd_logger.warning(
+                "[LWD][cloud] rejected mixed request req=%s: %s", request_id, exc
+            )
+            return
+        if use_mixed:
+            assert mixed is not None
+            assert peer is not None
+            mixed.track(peer, request)
         self.input_queue.put_nowait((EngineCoreRequestType.ADD, (request, 0)))
         lwd_logger.info(
             "[LWD][cloud] request added req=%s tokens=%d nonce=%d",
@@ -1054,6 +1141,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
 
     def _lwd_handle_abort_notify(self, notify: LwdAbortNotify) -> None:
         request_id = notify.request_id
+        mixed = getattr(self, "_lwd_mixed", None)
+        if mixed is not None:
+            mixed.release(request_id)
         ledger = self._lwd_ledger
         retired = ledger.retired_nonces.get(request_id)
         if request_id in ledger.retired_req_ids and retired == notify.prefix_nonce:
@@ -1157,8 +1247,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         request.block_hashes = [BlockHash(h) for h in req_notify.block_hashes]
         return request
 
-    @staticmethod
-    def _lwd_build_sampling_params(req_notify: LwdRequestNotify) -> SamplingParams:
+    def _lwd_build_sampling_params(
+        self, req_notify: LwdRequestNotify
+    ) -> SamplingParams:
         """Rebuild sampling state carried by the request notify."""
         values = {f: getattr(req_notify, f) for f in LWD_SAMPLING_DEFAULTS}
         values["stop_token_ids"] = list(values["stop_token_ids"])
@@ -1173,7 +1264,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             # Fail fast: a half-parsed request must never enter the queue.
             try:
                 sampling_params.structured_outputs = lwd_decode_structured_outputs(
-                    req_notify.structured_outputs, StructuredOutputsParams
+                    req_notify.structured_outputs,
+                    StructuredOutputsParams,
+                    mixed=getattr(self, "_lwd_mixed", None) is not None,
                 )
             except ValueError as exc:
                 raise ValueError(
@@ -1223,10 +1316,18 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_poll_coordination()
         return super().has_work()
 
+    def _lwd_poll_mixed_grammar(self) -> None:
+        mixed = getattr(self, "_lwd_mixed", None)
+        if mixed is None:
+            return
+        for peer, status in mixed.poll():
+            self._lwd_send_until_queued(peer, status)
+
     def step_with_batch_queue(self):
         """Drain the early-recv watermark at the head of the step (done
         MQ -> gate readiness predicate); the rest is native."""
         self._lwd_poll_coordination()
+        self._lwd_poll_mixed_grammar()
         self._lwd_drain_irecv_completions()
         engine_core_outputs, model_executed = super().step_with_batch_queue()
         self._lwd_publish_finished_usage(engine_core_outputs)
@@ -1281,6 +1382,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         """Same for the synchronous step path: drain the watermark at
         the head of the step, the rest is native."""
         self._lwd_poll_coordination()
+        self._lwd_poll_mixed_grammar()
         self._lwd_drain_irecv_completions()
         engine_core_outputs, model_executed = super().step()
         self._lwd_publish_finished_usage(engine_core_outputs)
@@ -1324,9 +1426,15 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         for outputs in engine_core_outputs.values():
             for request_id in outputs.finished_requests or ():
                 self._lwd_ledger.retire_request(request_id)
+                mixed = getattr(self, "_lwd_mixed", None)
+                if mixed is not None:
+                    mixed.release(request_id)
             for output in outputs.outputs:
                 if output.finish_reason is not None:
                     self._lwd_ledger.retire_request(output.request_id)
+                    mixed = getattr(self, "_lwd_mixed", None)
+                    if mixed is not None:
+                        mixed.release(output.request_id)
 
     def _lwd_drain_irecv_completions(self) -> None:
         """Merge every connection's done MQ into independent watermarks."""
@@ -1458,6 +1566,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             ledger.retire_request(request_id, preserve_prompt=True)
             self.aborts_queue.put_nowait([request_id])
             self.input_queue.put_nowait((EngineCoreRequestType.ABORT, [request_id]))
+        mixed = getattr(self, "_lwd_mixed", None)
+        if mixed is not None:
+            mixed.clear_connection(str(connection))
 
     def _lwd_note_arrived(
         self,

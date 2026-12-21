@@ -126,6 +126,7 @@ def _lwd_cloud_spec(
             )
         ),
         runner_kind=runner_kind,
+        mixed_structured_output=lwd_config.topology.feature_ctrl.mixed_structured_output,
     )
 
 
@@ -161,5 +162,6 @@ def _lwd_edge_spec(
         ),
         config=lwd_config.topology.control_plane,
         runner_kind=runner_kind,
+        mixed_structured_output=lwd_config.topology.feature_ctrl.mixed_structured_output,
         ctrl_tos=lwd_ctrl_tos(lwd_config),
     )
