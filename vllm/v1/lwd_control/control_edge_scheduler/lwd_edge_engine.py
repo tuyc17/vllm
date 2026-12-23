@@ -559,7 +559,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             return True
         if isinstance(msg, LwdCloudParamsNotify):
             connection = self._lwd_connection_of(peer)
-            if self._lwd_mixed is not None:
+            if self._lwd_mixed is not None and not msg.structured_output_lock_update:
                 self._lwd_mixed.clear_connection(connection)
             self._lwd_cloud_params[connection] = msg
             # Elastic partial start: a cloud that started after the edge

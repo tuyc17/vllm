@@ -84,7 +84,8 @@ mixed planner。
 
 ## 4. DP 后端选择与锁
 
-唯一锁状态是云 DP 的 `StructuredOutputManager.backend_name`，与集中式原生行为一致；
+运行时唯一锁状态是云 DP 的 `StructuredOutputManager.backend_name`，与集中式原生行为一致；
+显式 `structured_outputs_config.backend` 提供首次请求前即可知的有效后端，不另设锁。
 不按整个云实例建立第二把锁，也不在边建立全局锁。
 
 - 云未锁：边按原生 auto 或显式配置编译，云第一个成功初始化的 structured request
@@ -92,8 +93,13 @@ mixed planner。
 - 云已锁：边按该连接记忆的 `structured_output_locked_backend` 编译对应 handle。
 - 并发竞争：多个边同时选择不同后端时，先到并成功初始化者获胜；另一个请求直接失败，
   错误包含 `locked_backend`，不重试、不切换云、不做跨边锁定协商。
-- 新 peer 注册或重新注册时，云读取当时的 DP 锁，并随一次 CloudParams 通知该 peer。
-  同一 peer 的重试 HELLO 不重复发送；锁后续变化不广播。
+- 新 peer 注册或重新注册时，云随一次 CloudParams 通知当时的有效后端：显式配置立即
+  返回 `xgrammar`/`guidance`，`auto` 未锁时返回空，已锁时返回当前锁。同一 peer 的
+  重试 HELLO 不重复发送。
+- `auto` 首个请求形成 DP 锁后，云在既有 engine poll 中向每个已注册 peer 各补发一次
+  CloudParams；同一锁状态不重复广播。锁形成后才注册的 peer 直接取得当前锁，不会再收到
+  一次重复补发。补发消息的 `structured_output_lock_update=true`，边只更新该连接的后端，
+  不清空已知 handle 或在途上传；注册快照保持 false，仍执行重连清理。
 - 云处理 `backend_locked` 错误时，边只更新该 `LwdConnectionId` 的记忆，供后续请求使用。
 
 ## 5. 网关与无网关路由
@@ -125,7 +131,8 @@ engine-thread sender；不新增处理线程。
 | --- | --- | --- | --- |
 | `LwdLinkHello/LwdLinkAccept.mixed_structured_output` | 双向握手 | 布尔能力 | 建链时拒绝边开云关 |
 | `LwdCloudParamsNotify.structured_output_protocol` | 云→边 | `mixed-grammar-handle-v1` | 请求格式能力协商 |
-| `structured_output_locked_backend` | 云→边 | 注册时的 DP 锁 | 边请求级跟随后端 |
+| `structured_output_locked_backend` | 云→边 | 注册快照或 auto 首次锁后的 DP 锁 | 边请求级跟随后端 |
+| `structured_output_lock_update` | 云→边 | 默认 false；仅锁补发为 true | 区分锁更新与重连，避免清空在途上传 |
 | `mixed_profile_id` | 云→边 | deployment profile id | 防止不同混合词表混用 |
 | `grammar_profile_sha256` | 云→边 | grammar profile 摘要 | 校验编译选项和产物约定 |
 | `LwdRequestNotify.structured_outputs` | 边→云 | 原生 envelope 或 raw handle | 复用现有请求字段，无冗余副本 |
@@ -140,7 +147,8 @@ payload 摘要。raw handle 不使用 JSON 包装，不额外传 `backend`；后
 校验都来自 handle。
 
 现有 msgspec 固定字段负责协议语义，`extra` 只保留扩展点；当前 mixed 控制消息没有把
-必需语义藏在动态字段里。原生版本校验和 capability fence 继续负责跨版本拒绝。老版本
+必需语义藏在动态字段里。`structured_output_lock_update` 默认 false，未携带该字段的旧云
+注册快照仍按重连处理。原生版本校验和 capability fence 继续负责跨版本拒绝。老版本
 无法识别新增 tagged message 时按未知消息处理，不尝试降级成另一条 mixed 协议；关闭
 mixed 的既有部署不需要发送这些消息。
 
@@ -165,6 +173,9 @@ sequenceDiagram
     E->>C: Existing LwdRequestNotify(structured_outputs=raw handle)
     C->>C: Reassemble, validate envelope/payload digest, atomic publish and request pin
     C->>B: Native grammar_init(serialized handle)
+    opt auto changes an unlocked DP to its first backend
+        C-->>E: CloudParams(lock update), once per registered edge
+    end
     alt DP backend conflict, missing handle or compile failure
         C-->>E: GrammarStatus(error_code, locked_backend, error)
         E->>E: Fail only this request
@@ -233,7 +244,8 @@ planner 拒绝也进入同一请求级错误输出。上述错误只清理对应
 logits。边只重放云选出的 token id，因此 grammar 在云侧执行；边不另跑一次可能产生
 不同状态的 grammar 采样。
 
-当前验证以 Windows CPU 单元测试为主，覆盖配置、握手、消息编解码、DP 锁、编译/上传、
-ready/error、路由、生命周期和 raw logits 隔离。真实边云 E2E、真实模型的两种后端输出
+当前验证以 Windows CPU 单元测试为主，覆盖配置、握手、消息编解码、显式后端注册可见、
+auto 首次锁的多 peer 单次补发、锁更新与在途上传并存、DP 锁、编译/上传、ready/error、
+路由、生命周期和 raw logits 隔离。B1-B7 修复后的真实边云 E2E、真实模型的两种后端输出
 一致性、冷 artifact 网络耗时，以及 Ascend 910B/C 的 V1/V2、UCX/host、prefix、abort
 和混合负载仍需在目标环境验证。

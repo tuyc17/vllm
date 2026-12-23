@@ -266,6 +266,7 @@ class LwdCloudParamsNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[
     before READY, so both sides land on the same first row."""
     structured_output_protocol: str = ""
     structured_output_locked_backend: str = ""
+    structured_output_lock_update: bool = False
     mixed_profile_id: str = ""
     grammar_profile_sha256: str = ""
 

@@ -684,6 +684,127 @@ def _cloud_engine(controller):
     return engine
 
 
+def _cloud_lock_engine(tmp_path: Path, backend: str = "auto"):
+    controller = _cloud_controller(tmp_path, backend=backend)
+    engine = _cloud_engine(controller)
+    engine.structured_output_manager = controller.manager
+    engine._lwd_cloud_params = _cloud_params()
+    engine._lwd_edges = set()
+    engine._lwd_seen_connections = set()
+    engine._lwd_mixed_notified_backends = {}
+    sent = []
+    engine._lwd_send_until_queued = lambda peer, message: sent.append((peer, message))
+    return engine, controller, sent
+
+
+def test_cloud_registration_advertises_explicit_backend_before_first_request(tmp_path):
+    from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
+
+    engine, _, sent = _cloud_lock_engine(tmp_path, backend="guidance")
+    peer = LwdPeer("edge-0", 0)
+
+    engine._lwd_handle_peer_registered(peer)
+
+    assert len(sent) == 1
+    assert sent[0] == (peer, _cloud_params(locked="guidance"))
+
+
+def test_cloud_broadcasts_auto_backend_lock_once_per_registered_peer(tmp_path):
+    from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
+
+    engine, controller, sent = _cloud_lock_engine(tmp_path)
+    first = LwdPeer("edge-0", 0)
+    second = LwdPeer("edge-1", 0)
+    engine._lwd_handle_peer_registered(first)
+    engine._lwd_handle_peer_registered(second)
+    assert [message.structured_output_locked_backend for _, message in sent] == [
+        "",
+        "",
+    ]
+
+    controller.manager.locked_backend = "xgrammar"
+    engine._lwd_poll_mixed_grammar()
+
+    assert len(sent) == 4
+    assert {
+        (peer, message.structured_output_locked_backend) for peer, message in sent[2:]
+    } == {
+        (first, "xgrammar"),
+        (second, "xgrammar"),
+    }
+    engine._lwd_poll_mixed_grammar()
+    assert len(sent) == 4
+
+    late = LwdPeer("edge-2", 0)
+    engine._lwd_handle_peer_registered(late)
+    assert sent[-1] == (late, _cloud_params(locked="xgrammar"))
+    engine._lwd_poll_mixed_grammar()
+    assert len(sent) == 5
+
+
+def test_edge_lock_update_preserves_inflight_artifact_upload(tmp_path):
+    import threading
+
+    import msgspec
+
+    from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_engine import (
+        LwdEdgeEngineCore,
+    )
+    from vllm.v1.lwd_control.control_edge_scheduler.lwd_heartbeat import (
+        LwdHeartbeatMonitor,
+    )
+    from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
+    from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
+        LwdExtra,
+        lwd_decode_cloud_to_edge,
+        lwd_encode_message,
+    )
+    from vllm.v1.lwd_control.lwd_mixed.lwd_edge_mixed import LwdEdgeMixedGrammar
+
+    connection = LwdConnectionId(0, 0, 0)
+    clouds = {connection: _cloud_params()}
+    controller = LwdEdgeMixedGrammar(
+        planner=_planner(tmp_path), cloud_params=clouds, send=lambda *args: True
+    )
+    handle, payload = _artifact(b"inflight")
+    request = Request(
+        request_id="inflight",
+        prompt_token_ids=[],
+        sampling_params=SamplingParams(
+            structured_outputs=StructuredOutputsParams(serialized_grammar_handle=handle)
+        ),
+        pooling_params=None,
+    )
+    controller.submit(request, connection, payload, LwdRequestNotify("inflight", 0))
+    assert controller.pending
+
+    engine = object.__new__(LwdEdgeEngineCore)
+    engine.lwd_config = SimpleNamespace(
+        connections=[SimpleNamespace(cloud_id=0, dp_idx=0, connection_id=connection)],
+        topology=SimpleNamespace(dynamic_membership=False),
+    )
+    engine._lwd_draining_connections = set()
+    engine._lwd_runtime_connections = {}
+    engine._lwd_mixed = controller
+    engine._lwd_cloud_params = clouds
+    engine._lwd_cloud_params_received = threading.Event()
+    engine._lwd_heartbeat = LwdHeartbeatMonitor(10.0, 1.0)
+    engine.scheduler = SimpleNamespace(lwd_update_cloud_params=lambda *args: None)
+    engine._lwd_adopt_cloud = lambda *args: None
+    peer = LwdPeer(0, 0)
+
+    wire = msgspec.msgpack.decode(lwd_encode_message(_cloud_params(locked="xgrammar")))
+    wire["structured_output_lock_update"] = True
+    message, extra = lwd_decode_cloud_to_edge(msgspec.msgpack.encode(wire))
+    assert engine._lwd_dispatch_message(peer, message, extra)
+
+    assert controller.pending
+    assert clouds[connection].structured_output_locked_backend == "xgrammar"
+    registration = msgspec.structs.replace(message, structured_output_lock_update=False)
+    engine._lwd_dispatch_message(peer, registration, LwdExtra())
+    assert not controller.pending
+
+
 def test_cloud_chunk_dispatch_only_queues_for_engine_thread(tmp_path):
     from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
 

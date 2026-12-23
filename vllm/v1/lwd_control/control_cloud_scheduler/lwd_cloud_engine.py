@@ -346,6 +346,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_cloud_conc_last_log = 0.0
         sched_config = self.vllm_config.scheduler_config
         self._lwd_mixed = None
+        self._lwd_mixed_notified_backends: dict[LwdPeer, str] = {}
         if self.lwd_config.topology.feature_ctrl.mixed_structured_output:
             self._lwd_mixed = LwdCloudMixedGrammar.from_config(
                 self.vllm_config, self.structured_output_manager
@@ -443,6 +444,18 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             return False
         return True
 
+    def _lwd_current_cloud_params(self) -> LwdCloudParamsNotify:
+        mixed = getattr(self, "_lwd_mixed", None)
+        if mixed is None:
+            return self._lwd_cloud_params
+        locked_backend = self.structured_output_manager.locked_backend
+        if locked_backend is None and mixed.configured_backend != "auto":
+            locked_backend = mixed.configured_backend
+        return msgspec.structs.replace(
+            self._lwd_cloud_params,
+            structured_output_locked_backend=locked_backend or "",
+        )
+
     def _lwd_handle_peer_registered(self, peer: LwdPeer) -> None:
         """Engine thread: remember the edge and send it the scheduling
         limits before anything else."""
@@ -468,13 +481,10 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         # the reset cannot fire on a mere link blip.)
         self._lwd_ledger.latest_seqnos.pop(connection, None)
         self._lwd_ledger.pending_seqnos.pop(connection, None)
-        cloud_params = self._lwd_cloud_params
+        cloud_params = self._lwd_current_cloud_params()
         if self._lwd_mixed is not None:
-            cloud_params = msgspec.structs.replace(
-                cloud_params,
-                structured_output_locked_backend=(
-                    self.structured_output_manager.locked_backend or ""
-                ),
+            self._lwd_mixed_notified_backends[peer] = (
+                cloud_params.structured_output_locked_backend
             )
         self._lwd_send_until_queued(peer, cloud_params)
         if self._lwd_membership_runtime is not None:
@@ -488,7 +498,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         lwd_file_logger.info(
             "[LWD][cloud] edge %s registered; scheduling limits sent: %s",
             peer,
-            self._lwd_cloud_params,
+            cloud_params,
         )
 
     def _lwd_send_until_queued(
@@ -1324,6 +1334,15 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             return
         for peer, status in mixed.poll():
             self._lwd_send_until_queued(peer, status)
+        cloud_params = msgspec.structs.replace(
+            self._lwd_current_cloud_params(), structured_output_lock_update=True
+        )
+        locked_backend = cloud_params.structured_output_locked_backend
+        for peer in self._lwd_edges:
+            if self._lwd_mixed_notified_backends.get(peer) == locked_backend:
+                continue
+            self._lwd_send_until_queued(peer, cloud_params)
+            self._lwd_mixed_notified_backends[peer] = locked_backend
 
     def step_with_batch_queue(self):
         """Drain the early-recv watermark at the head of the step (done
