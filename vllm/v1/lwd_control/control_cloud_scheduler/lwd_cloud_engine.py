@@ -785,6 +785,8 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                     msg.index,
                     msg.total_bytes,
                     msg.data,
+                    msg.request_id,
+                    msg.prefix_nonce,
                 )
             except (LwdGrammarArtifactError, ValueError) as exc:
                 lwd_logger.exception(

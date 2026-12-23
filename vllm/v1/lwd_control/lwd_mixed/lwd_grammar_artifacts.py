@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import hashlib
 import hmac
 import os
 import tempfile
@@ -29,7 +30,14 @@ def validate_grammar_artifact(raw: bytes, handle: str) -> None:
     )
 
     try:
-        lwd_mixed_backend_from_handle(handle)
+        backend = lwd_mixed_backend_from_handle(handle)
+        if backend == "guidance":
+            digest = hashlib.sha256(raw).hexdigest()
+            if not hmac.compare_digest(handle.split("_", 1)[1], digest):
+                raise LwdGrammarArtifactError(
+                    "invalid_artifact", "grammar artifact digest mismatch"
+                )
+            return
         envelope = require_keys(
             parse_json(raw), {"payload", "sha256"}, "grammar envelope"
         )
@@ -78,7 +86,7 @@ class LwdGrammarArtifactStore:
         self.max_artifact_bytes = max_artifact_bytes
         self.max_reassembly_bytes = max_reassembly_bytes
         self.max_cached_bytes = max_cached_bytes
-        self._assemblies: dict[tuple[str, str], _LwdAssembly] = {}
+        self._assemblies: dict[tuple[str, str, str, int], _LwdAssembly] = {}
         self._pins: dict[str, tuple[str, str]] = {}
         self._cache: OrderedDict[str, int] = OrderedDict()
         for path in self.directory.glob("[ml]gram_*.json"):
@@ -109,9 +117,12 @@ class LwdGrammarArtifactStore:
         index: int,
         total_bytes: int,
         data: bytes,
+        *,
+        request_id: str = "",
+        prefix_nonce: int = 0,
     ) -> bool:
         self._path(handle)
-        key = (connection, handle)
+        key = (connection, handle, request_id, prefix_nonce)
         try:
             return self._accept_chunk(key, index, total_bytes, data)
         except Exception:
@@ -120,7 +131,7 @@ class LwdGrammarArtifactStore:
 
     def _accept_chunk(
         self,
-        key: tuple[str, str],
+        key: tuple[str, str, str, int],
         index: int,
         total_bytes: int,
         data: bytes,

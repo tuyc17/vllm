@@ -41,6 +41,25 @@ def _artifact(payload: bytes) -> tuple[str, bytes]:
     return "mgram_" + digest, envelope
 
 
+def _lgram_artifact() -> tuple[str, bytes]:
+    from mixed_tokenizer.codec import canonical_json
+
+    document = {
+        "format": "llguidance-mixed-prepared-grammar-v1",
+        "compiler_abi": "test-abi",
+        "binding": {
+            "profile_id": "profile-0",
+            "artifact_sha256": "0" * 64,
+            "permutation_commitment": "1" * 64,
+        },
+        "grammar": {"root": "yes"},
+        "guidance": {},
+        "payload_sha256": "2" * 64,
+    }
+    payload = canonical_json(document)
+    return "lgram_" + hashlib.sha256(payload).hexdigest(), payload
+
+
 def test_store_derives_memory_limits_from_custom_artifact_limit(tmp_path):
     limit = 40 * 1024 * 1024
     store = LwdGrammarArtifactStore(tmp_path, max_artifact_bytes=limit)
@@ -55,6 +74,15 @@ def test_store_rejects_self_consistent_envelope_under_wrong_handle(tmp_path):
 
     with pytest.raises(LwdGrammarArtifactError, match="digest"):
         store.accept_chunk("edge-0", "mgram_" + "0" * 64, 0, len(payload), payload)
+
+
+def test_store_accepts_raw_content_addressed_lgram(tmp_path):
+    handle, payload = _lgram_artifact()
+    store = LwdGrammarArtifactStore(tmp_path)
+
+    assert store.accept_chunk("edge-0", handle, 0, len(payload), payload)
+    assert store.contains(handle)
+    assert (tmp_path / f"{handle}.json").read_bytes() == payload
 
 
 def test_store_reassembles_and_publishes_content_addressed_artifact(tmp_path):
@@ -299,9 +327,10 @@ class _TrustedFactory:
         backend = route.backend or self.backend
         if backend == "auto":
             backend = "xgrammar"
-        handle, payload = _artifact(f"{backend}:{spec.kind}".encode())
         if backend == "guidance":
-            handle = handle.replace("mgram_", "lgram_", 1)
+            handle, payload = _lgram_artifact()
+        else:
+            handle, payload = _artifact(f"{backend}:{spec.kind}".encode())
         path = self.output_dir / f"{handle}.json"
         path.write_bytes(payload)
         self.calls.append((spec, route.backend, route.target))
@@ -851,6 +880,42 @@ def test_cloud_invalid_chunk_returns_request_scoped_status(tmp_path):
     assert status.error_code == "too_large"
 
 
+def test_cloud_interleaved_cold_uploads_are_isolated_by_request(tmp_path):
+    from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
+    from vllm.v1.lwd_control.lwd_comm.lwd_messages import LwdExtra
+
+    controller = _cloud_controller(tmp_path)
+    engine = _cloud_engine(controller)
+    peer = LwdPeer(0, 0)
+    handle, payload = _artifact(b"concurrent-cold-upload")
+    split = len(payload) // 2
+    sent = []
+    engine._lwd_send_until_queued = lambda peer, status: sent.append(status)
+    chunks = [
+        LwdGrammarChunkNotify(
+            handle,
+            index,
+            len(payload),
+            payload[:split] if index == 0 else payload[split:],
+            request_id=f"request-{request_name}",
+            prefix_nonce=nonce,
+        )
+        for request_name, nonce, index in (
+            ("a", 11, 0),
+            ("b", 12, 0),
+            ("a", 11, 1),
+            ("b", 12, 1),
+        )
+    ]
+
+    for chunk in chunks:
+        engine._lwd_handle_edge_message(peer, chunk, LwdExtra())
+
+    assert sent == []
+    assert controller.store.contains(handle)
+    assert controller.store._assemblies == {}
+
+
 def test_edge_remote_grammar_error_aborts_request_and_returns_error(tmp_path):
     from vllm.v1.engine import EngineCoreRequestType, FinishReason
 
@@ -1028,6 +1093,18 @@ def test_gateway_rejects_incompatible_mixed_dp_before_compiling(tmp_path):
     assert "locked_backend=xgrammar" in reason
     assert request.abort_immediately
     assert engine.aborts_queue.get_nowait() == [request.request_id]
+
+
+def test_direct_route_reports_why_all_mixed_dps_are_incompatible(tmp_path):
+    engine, _, _, selected, _ = _mixed_routing_engine(tmp_path, backend="guidance")
+    engine._lwd_mixed.cloud_params[selected] = _cloud_params(locked="xgrammar")
+    request = _routing_request()
+
+    engine._lwd_admit_and_notify(request)
+
+    _, reason = engine._lwd_rejection_reasons[request.request_id]
+    assert "no compatible cloud connection" in reason
+    assert "locked_backend=xgrammar" in reason
 
 
 def test_direct_route_filters_incompatible_dp_and_sends_locked_backend(tmp_path):

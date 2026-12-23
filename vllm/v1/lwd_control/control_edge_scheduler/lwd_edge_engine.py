@@ -847,11 +847,14 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             and structured.uses_remote_grammar
         )
 
+        mixed_rejections: list[str] = []
+
         def compatible(connection: LwdConnectionId) -> bool:
             assert mixed is not None
             try:
                 mixed.validate_cloud(connection)
-            except LwdMixedGrammarError:
+            except LwdMixedGrammarError as exc:
+                mixed_rejections.append(f"{connection}: {exc}")
                 return False
             return True
 
@@ -866,6 +869,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             dp_idx = self.scheduler.lwd_admit_request(
                 request, preferred, candidate_filter=compatible if use_mixed else None
             )
+            mixed_rejections.clear()
             # The one line that answers "which cloud did this request go to":
             # routed-connection vs preferred-connection contrast exposes a
             # dropped probe preference (None = round-robin/scoring decided).
@@ -902,7 +906,10 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             if use_mixed and isinstance(exc, (LwdMixedGrammarError, RuntimeError)):
                 assert mixed is not None
                 mixed.cancel(request.request_id)
-                self._lwd_reject_after_enqueue(request, str(exc))
+                reason = str(exc)
+                if mixed_rejections:
+                    reason = f"{reason}; {'; '.join(mixed_rejections)}"
+                self._lwd_reject_after_enqueue(request, reason)
                 return
             raise
 

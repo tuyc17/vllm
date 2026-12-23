@@ -106,8 +106,18 @@ class LwdCloudMixedGrammar:
         index: int,
         total_bytes: int,
         data: bytes,
+        request_id: str,
+        prefix_nonce: int,
     ) -> bool:
-        return self.store.accept_chunk(connection, handle, index, total_bytes, data)
+        return self.store.accept_chunk(
+            connection,
+            handle,
+            index,
+            total_bytes,
+            data,
+            request_id=request_id,
+            prefix_nonce=prefix_nonce,
+        )
 
     def pin(self, request_id: str, handle: str, connection: str) -> None:
         backend = lwd_mixed_backend_from_handle(handle)

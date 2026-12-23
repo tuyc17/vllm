@@ -47,6 +47,11 @@ policy，并只接受能完整复现该 source identity 的选项；legacy/profi
 身份。`mixed-tokenizer` 的 `grammar_build profile/grammar` CLI 同样接受
 `--tokenizer-kind`、`--added-policy` 等 native 选项。
 
+guidance 编译要求安装 `desternylin/llguidance` fork（验证基线为 `9ef8533`，包版本
+1.9.1）构建的 wheel，其中包含 `LLParserLimits.max_direct_tail_states` 和
+`max_direct_tail_depth`。PyPI 1.7.6、1.11.0 均不提供这些 API；当前公共 PyPI 版本约束
+不能替代该 fork。部署侧需要提供并分发该私有 wheel，不能仅安装公共包后运行 guidance。
+
 ## 3. 配置
 
 在既有 LWD YAML 中增加：
@@ -116,7 +121,9 @@ mixed planner。
 ### 无网关
 
 既有调度器选择候选云 DP 时增加请求级兼容性过滤：过滤协议/profile 不匹配及显式后端
-与已知锁冲突的连接，再执行原生 preferred/round-robin 选择。无兼容连接时直接失败。
+与已知锁冲突的连接，再执行原生 preferred/round-robin 选择。无兼容连接时直接失败，
+请求级错误同时携带每个被过滤连接的协议/profile/后端原因（包括 `locked_backend`），
+不再只返回笼统的 `no compatible cloud connection`。
 路由固定后，请求、artifact、RangeNotify、abort 和结果都沿用同一连接；发送后不 failover。
 
 `edge_share` 继续由 `_lwd_edge_id_of()` 区分逻辑边；兼容性状态按完整连接保存，不把
@@ -136,14 +143,20 @@ engine-thread sender；不新增处理线程。
 | `mixed_profile_id` | 云→边 | deployment profile id | 防止不同混合词表混用 |
 | `grammar_profile_sha256` | 云→边 | grammar profile 摘要 | 校验编译选项和产物约定 |
 | `LwdRequestNotify.structured_outputs` | 边→云 | 原生 envelope 或 raw handle | 复用现有请求字段，无冗余副本 |
-| `LwdGrammarChunkNotify` | 边→云 | `handle,index,total_bytes,data,request_id,prefix_nonce` | 仅冷 artifact 的有序可靠上传；请求身份用于失败返回 |
+| `LwdGrammarChunkNotify` | 边→云 | `handle,index,total_bytes,data,request_id,prefix_nonce` | 仅冷 artifact 的有序可靠上传；请求身份隔离重组并用于失败返回 |
 | `LwdGrammarStatusNotify` | 云→边 | 请求 id、nonce、错误、锁 | 放行 grammar 或失败当前请求 |
 
 handle 严格为 `mgram_<64位小写SHA-256>` 或 `lgram_<64位小写SHA-256>`，分别表示
-xgrammar 和 guidance。artifact 文件是 `{"payload": ..., "sha256": ...}` envelope；
-handle 和 envelope 中的摘要都对应 canonical JSON payload，而不是 envelope 文件整体的
-自哈希。边编译后和云重组后共用同一个校验器，同时核对 handle、envelope 声明和真实
-payload 摘要。raw handle 不使用 JSON 包装，不额外传 `backend`；后端、cache key 和完整性
+xgrammar 和 guidance。边编译后和云重组后共用同一个校验器，按 handle 对应的后端分流：
+
+- `mgram` 文件是 `{"payload": ..., "sha256": ...}` envelope；handle 和 envelope 中的摘要
+  都对应 canonical JSON payload，而不是 envelope 文件整体的自哈希。校验器同时核对
+  handle、envelope 声明和真实 payload 摘要。
+- `lgram` 文件是 LLGuidance prepared 文档，handle 摘要是原始文件字节的 SHA-256。
+  接收时校验文件字节与 handle；prepared schema、binding 和内部 payload 摘要继续由
+  `lgram_runtime` 在加载时严格校验。
+
+raw handle 不使用 JSON 包装，不额外传 `backend`；后端、cache key 和完整性
 校验都来自 handle。
 
 现有 msgspec 固定字段负责协议语义，`extra` 只保留扩展点；当前 mixed 控制消息没有把
@@ -171,7 +184,7 @@ sequenceDiagram
         end
     end
     E->>C: Existing LwdRequestNotify(structured_outputs=raw handle)
-    C->>C: Reassemble, validate envelope/payload digest, atomic publish and request pin
+    C->>C: Reassemble by request, validate artifact digest, atomic publish and request pin
     C->>B: Native grammar_init(serialized handle)
     opt auto changes an unlocked DP to its first backend
         C-->>E: CloudParams(lock update), once per registered edge
@@ -200,11 +213,13 @@ sequenceDiagram
 
 ## 8. 云端加载与混合 batch
 
-云收到 chunk 后只投现有 input queue；engine 线程校验 handle、要求 chunk 连续，校验
-envelope/payload 摘要，并通过临时文件、`fsync` 和 `os.replace` 原子发布。非法 chunk 被
-丢弃并记录，同时通过 `LwdGrammarStatusNotify` 返回该 chunk 携带的请求 id 和 nonce；
-不调用全局 `_lwd_fail()`。旧发送端未携带请求 id 时只记录 chunk 错误，后续 RequestNotify
-仍通过 `missing_handle` 等请求状态结束，不新增兼容消息或重传流程。
+云收到 chunk 后只投现有 input queue；engine 线程校验 handle、要求 chunk 连续，并按后端
+校验 artifact 摘要，通过临时文件、`fsync` 和 `os.replace` 原子发布。重组状态以
+`(connection, handle, request_id, prefix_nonce)` 为 key，同一连接上同 schema 的并发冷请求
+拥有独立缓冲区，完整上传仍幂等发布同一内容寻址文件；在途内存限额覆盖所有并发重组。
+非法 chunk 被丢弃并记录，同时通过 `LwdGrammarStatusNotify` 返回该 chunk 携带的请求 id 和
+nonce；不调用全局 `_lwd_fail()`。旧发送端未携带请求 id 时只记录 chunk 错误，后续
+RequestNotify 仍通过 `missing_handle` 等请求状态结束，不新增兼容消息或重传流程。
 
 RequestNotify 到达后按连接和请求 pin artifact，重建只含
 `serialized_grammar_handle` 的 `StructuredOutputsParams`，然后进入原生
@@ -245,7 +260,8 @@ logits。边只重放云选出的 token id，因此 grammar 在云侧执行；�
 不同状态的 grammar 采样。
 
 当前验证以 Windows CPU 单元测试为主，覆盖配置、握手、消息编解码、显式后端注册可见、
-auto 首次锁的多 peer 单次补发、锁更新与在途上传并存、DP 锁、编译/上传、ready/error、
-路由、生命周期和 raw logits 隔离。B1-B7 修复后的真实边云 E2E、真实模型的两种后端输出
-一致性、冷 artifact 网络耗时，以及 Ascend 910B/C 的 V1/V2、UCX/host、prefix、abort
+auto 首次锁的多 peer 单次补发、锁更新与在途上传并存、DP 锁、两种 artifact 摘要校验、
+同 schema 并发冷上传的请求级隔离、编译/上传、ready/error、路由失败原因、生命周期和
+raw logits 隔离。B1-B9 修复后的真实边云 E2E、真实模型的两种后端输出一致性、跨机多边
+冷启动并发、冷 artifact 网络耗时，以及 Ascend 910B/C 的 V1/V2、UCX/host、prefix、abort
 和混合负载仍需在目标环境验证。
