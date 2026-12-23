@@ -12,6 +12,7 @@ from vllm import envs
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import unwrap_req_id
 from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
+    LwdGrammarChunkNotify,
     LwdGrammarStatusNotify,
     LwdRequestNotify,
     lwd_mixed_backend_from_handle,
@@ -64,6 +65,9 @@ class LwdCloudMixedGrammar:
         from mixed_tokenizer.deployment import verify_deployment
 
         deployment = Path(vllm_config.model_config.tokenizer)
+        lwd_config = vllm_config.lwd_config
+        if lwd_config is None:
+            raise ValueError("a mixed structured output cloud requires LWD config")
         manifest = verify_deployment(deployment)
         envelope = json.loads(
             (deployment / "grammar_profile.json").read_text(encoding="utf-8")
@@ -77,7 +81,10 @@ class LwdCloudMixedGrammar:
             Path(envs.VLLM_CACHE_ROOT)
             / "lwd_mixed_structured_output"
             / manifest["profile_id"]
-            / "cloud"
+            / "cloud",
+            max_artifact_bytes=(
+                lwd_config.topology.feature_ctrl.mixed_max_artifact_bytes
+            ),
         )
         os.environ["MIXED_GRAMMAR_DIRECTORY"] = str(store.directory)
         return cls(
@@ -146,13 +153,17 @@ class LwdCloudMixedGrammar:
 
     def status(
         self,
-        request: LwdRequestNotify | Request,
+        request: LwdGrammarChunkNotify | LwdRequestNotify | Request,
         error: Exception | None = None,
     ) -> LwdGrammarStatusNotify:
         locked = self.manager.locked_backend or self.configured_backend
         if locked == "auto":
             locked = ""
-        error_code = error.error_code if isinstance(error, LwdMixedGrammarError) else ""
+        error_code = (
+            error.error_code
+            if isinstance(error, (LwdGrammarArtifactError, LwdMixedGrammarError))
+            else ""
+        )
         if (
             error is not None
             and not error_code
@@ -170,7 +181,7 @@ class LwdCloudMixedGrammar:
         return LwdGrammarStatusNotify(
             request_id=unwrap_req_id(request.request_id),
             prefix_nonce=getattr(request, "prefix_nonce", None)
-            if isinstance(request, LwdRequestNotify)
+            if isinstance(request, (LwdGrammarChunkNotify, LwdRequestNotify))
             else getattr(request, "lwd_prefix_nonce", 0),
             error_code=error_code,
             locked_backend=locked,

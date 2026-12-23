@@ -776,11 +776,13 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                     msg.total_bytes,
                     msg.data,
                 )
-            except (LwdGrammarArtifactError, ValueError):
+            except (LwdGrammarArtifactError, ValueError) as exc:
                 lwd_logger.exception(
                     "[LWD][cloud] discarded invalid mixed grammar chunk handle=%s",
                     msg.handle,
                 )
+                if msg.request_id:
+                    self._lwd_send_until_queued(peer, mixed.status(msg, error=exc))
             return
         if (
             self._lwd_membership_runtime is not None

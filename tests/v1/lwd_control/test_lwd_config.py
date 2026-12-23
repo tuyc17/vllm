@@ -62,6 +62,14 @@ def test_mixed_structured_output_feature_is_strict_and_disabled_by_default():
     )
     with pytest.raises(ValueError):
         LwdFeatures(mixed_asset_dir="")
+    assert LwdFeatures().mixed_max_artifact_bytes == 32 * 1024 * 1024
+    assert (
+        LwdFeatures(mixed_max_artifact_bytes=64 * 1024 * 1024).mixed_max_artifact_bytes
+        == 64 * 1024 * 1024
+    )
+    for invalid in (0, -1, 1.0, 64 * 1024 * 1024 + 1):
+        with pytest.raises(ValueError):
+            LwdFeatures(mixed_max_artifact_bytes=invalid)
 
 
 def test_lwd_spec_factor_table():

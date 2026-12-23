@@ -278,6 +278,8 @@ class LwdGrammarChunkNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore
     total_bytes: int
     data: bytes
     extra: _LwdExtraMap | None = None
+    request_id: str = ""
+    prefix_nonce: int = 0
 
 
 class LwdGrammarStatusNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]

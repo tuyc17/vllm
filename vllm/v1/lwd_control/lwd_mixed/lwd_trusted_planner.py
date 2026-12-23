@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +15,11 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdCloudParamsNotify,
     LwdMixedBackend,
     lwd_mixed_backend_from_handle,
+)
+from vllm.v1.lwd_control.lwd_mixed.lwd_grammar_artifacts import (
+    DEFAULT_MAX_ARTIFACT_BYTES,
+    LwdGrammarArtifactError,
+    validate_grammar_artifact,
 )
 from vllm.v1.structured_output.utils import grammar_is_likely_lark
 
@@ -57,6 +61,8 @@ class LwdTrustedGrammarPlanner:
         backend: str,
         profile_id: str,
         profile_sha256: str,
+        disable_any_whitespace: bool = False,
+        max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
     ) -> None:
         if backend not in {"auto", "xgrammar", "guidance"}:
             raise ValueError(
@@ -66,11 +72,14 @@ class LwdTrustedGrammarPlanner:
         self.backend = backend
         self.profile_id = profile_id
         self.profile_sha256 = profile_sha256
+        self.disable_any_whitespace = disable_any_whitespace
+        self.max_artifact_bytes = max_artifact_bytes
 
     @classmethod
     def from_config(cls, vllm_config: VllmConfig) -> LwdTrustedGrammarPlanner:
         from mixed_tokenizer.codec import digest_json
         from mixed_tokenizer.deployment import verify_deployment
+        from mixed_tokenizer.native_source import recover_native_options
         from mixed_tokenizer.trusted_constraints import TrustedGrammarFactory
 
         lwd_config = vllm_config.lwd_config
@@ -102,19 +111,26 @@ class LwdTrustedGrammarPlanner:
             / "edge"
         )
         output_dir.mkdir(parents=True, exist_ok=True)
+        artifact = root / "runtime" / "mixed_tokenizer.json"
         factory = TrustedGrammarFactory(
             source_dir=Path(source_dir),
-            artifact=root / "runtime" / "mixed_tokenizer.json",
+            artifact=artifact,
             trusted_map=root / "trusted" / "byte_permutation.json",
             profile=profile_path,
             output_dir=output_dir,
             backend=backend,
+            native_options=recover_native_options(Path(source_dir), artifact),
         )
+        features = lwd_config.topology.feature_ctrl
         return cls(
             factory=factory,
             backend=backend,
             profile_id=manifest["profile_id"],
             profile_sha256=envelope["sha256"],
+            disable_any_whitespace=(
+                vllm_config.structured_outputs_config.disable_any_whitespace
+            ),
+            max_artifact_bytes=features.mixed_max_artifact_bytes,
         )
 
     def validate_cloud(self, cloud: LwdCloudParamsNotify) -> str:
@@ -146,8 +162,7 @@ class LwdTrustedGrammarPlanner:
             )
         return locked
 
-    @staticmethod
-    def _grammar_spec(params: StructuredOutputsParams) -> GrammarSpec:
+    def _grammar_spec(self, params: StructuredOutputsParams) -> GrammarSpec:
         from mixed_tokenizer.grammar_options import frontend_options_from_vllm
         from mixed_tokenizer.trusted_constraints import GrammarSpec
 
@@ -155,7 +170,9 @@ class LwdTrustedGrammarPlanner:
             raise LwdMixedGrammarError(
                 "invalid_request", "disable_additional_properties is unsupported"
             )
-        options = frontend_options_from_vllm(params.disable_any_whitespace)
+        options = frontend_options_from_vllm(
+            params.disable_any_whitespace or self.disable_any_whitespace
+        )
         if params.json is not None:
             return GrammarSpec("json_schema", params.json, options)
         if params.json_object:
@@ -212,10 +229,19 @@ class LwdTrustedGrammarPlanner:
             )
         path = Path(str(result["path"]))
         payload = path.read_bytes()
-        if hashlib.sha256(payload).hexdigest() != handle.split("_", 1)[1]:
+        if len(payload) > self.max_artifact_bytes:
             raise LwdMixedGrammarError(
-                "invalid_artifact", "compiled grammar digest mismatch"
+                "too_large",
+                f"grammar artifact has {len(payload)} bytes; "
+                f"limit is {self.max_artifact_bytes}",
+                locked_backend=locked,
             )
+        try:
+            validate_grammar_artifact(payload, handle)
+        except LwdGrammarArtifactError as exc:
+            raise LwdMixedGrammarError(
+                exc.error_code, str(exc), locked_backend=locked
+            ) from exc
         for name in (
             "json",
             "regex",

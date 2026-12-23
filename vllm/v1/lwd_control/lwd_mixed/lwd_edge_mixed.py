@@ -98,7 +98,11 @@ class LwdEdgeMixedGrammar:
         self._pending_notifies[request.request_id] = (connection, notify, extra)
         try:
             self._uploads.submit(
-                connection, request.request_id, notify.structured_outputs, payload
+                connection,
+                request.request_id,
+                notify.structured_outputs,
+                payload,
+                notify.prefix_nonce,
             )
         except Exception:
             self._pending_notifies.pop(request.request_id, None)
@@ -152,15 +156,22 @@ class LwdEdgeMixedGrammar:
     def _send_chunk(
         self,
         connection: LwdConnectionId,
+        request_id: str,
         handle: str,
         index: int,
         total_bytes: int,
+        prefix_nonce: int,
         data: bytes,
     ) -> bool:
         return self._send(
             connection,
             LwdGrammarChunkNotify(
-                handle=handle, index=index, total_bytes=total_bytes, data=data
+                handle=handle,
+                index=index,
+                total_bytes=total_bytes,
+                data=data,
+                request_id=request_id,
+                prefix_nonce=prefix_nonce,
             ),
             None,
         )

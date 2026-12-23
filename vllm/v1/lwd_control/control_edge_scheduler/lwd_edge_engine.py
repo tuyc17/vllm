@@ -813,12 +813,12 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         )
 
     def _lwd_reject_after_enqueue(self, request: Request, reason: str) -> None:
-        """Reject on the next step, after the caller's single native enqueue.
+        """Save the error and let the native enqueue perform the abort.
 
-        Finishing here as well would complete the request before it exists in
-        the scheduler. The saved reason lets abort_requests finish it with an
-        error instead of a cancellation after the native cleanup has run.
+        The saved reason lets abort_requests finish it with an error instead
+        of a cancellation after the native cleanup has run.
         """
+        request.abort_immediately = True
         self._lwd_rejection_reasons[request.request_id] = (
             request.client_index,
             reason,
@@ -943,7 +943,15 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         ):
             mixed = getattr(self, "_lwd_mixed", None)
             if mixed is not None:
-                mixed.handle_status(*request, self.scheduler.requests)
+                connection, status = request
+                if mixed.handle_status(
+                    connection, status, self.scheduler.requests
+                ) and (status.error_code or status.error):
+                    self._lwd_rejection_reasons[status.request_id] = (
+                        self.scheduler.requests[status.request_id].client_index,
+                        status.error or status.error_code,
+                    )
+                    self.abort_requests([status.request_id])
             return
         control = getattr(self, "_lwd_prefix_control", None)
         if control is not None and control.handle_client_request(request_type, request):

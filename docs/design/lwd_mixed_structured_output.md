@@ -40,6 +40,13 @@ grammar profile。LWD 使用的目录布局为：
 位于同一根目录下的 `<profile_id>/cloud`。云不依赖边侧路径，也不通过 `mixed_asset_dir`
 寻找产物。
 
+native tokenizer 资产在 artifact 的 `source` 中保存 `model_id`、内容 revision 和逐文件
+SHA-256。边初始化 planner 时据此恢复 `NativeSourceOptions`，逐个尝试合法的 added-token
+policy，并只接受能完整复现该 source identity 的选项；legacy/profile 资产继续走原有加载
+路径。这样不会回退到固定 legacy 文件清单，也不会把 `tokenizer.json` 错当成唯一 source
+身份。`mixed-tokenizer` 的 `grammar_build profile/grammar` CLI 同样接受
+`--tokenizer-kind`、`--added-policy` 等 native 选项。
+
 ## 3. 配置
 
 在既有 LWD YAML 中增加：
@@ -49,6 +56,7 @@ feature_ctrl:
   mixed_structured_output: true
   mixed_asset_dir: /opt/lwd/mixed       # 仅边需要；云可省略
   mixed_grammar_wait_timeout_s: 30.0     # 可选，(0, 300] 秒
+  mixed_max_artifact_bytes: 33554432     # 可省略；默认 32 MiB，最大 64 MiB
 ```
 
 | 字段 | 默认值 | 约束 |
@@ -56,6 +64,11 @@ feature_ctrl:
 | `mixed_structured_output` | `false` | 严格布尔值；控制两端能力和原生/mixed 请求路径 |
 | `mixed_asset_dir` | `null` | 开启后的边必需；必须是非空白字符串 |
 | `mixed_grammar_wait_timeout_s` | `30.0` | 严格浮点数，范围为 `(0, 300]`，覆盖编译、上传和云初始化等待 |
+| `mixed_max_artifact_bytes` | `33554432` | 可选严格整数，范围为 1 字节至 64 MiB；两端使用同一上传/接收上限 |
+
+边编译 JSON grammar 时，请求级和服务端 `structured_outputs_config` 中的
+`disable_any_whitespace` 任一为 true 即使用 compact JSON，因此引擎级配置能直接作用于
+mixed planner。
 
 `structured_outputs_config.backend` 保持原生配置，可取 `auto`、`xgrammar` 或
 `guidance`。显式后端在两端不一致时请求失败；`auto` 允许每个云 DP 独立锁到不同后端，
@@ -116,12 +129,15 @@ engine-thread sender；不新增处理线程。
 | `mixed_profile_id` | 云→边 | deployment profile id | 防止不同混合词表混用 |
 | `grammar_profile_sha256` | 云→边 | grammar profile 摘要 | 校验编译选项和产物约定 |
 | `LwdRequestNotify.structured_outputs` | 边→云 | 原生 envelope 或 raw handle | 复用现有请求字段，无冗余副本 |
-| `LwdGrammarChunkNotify` | 边→云 | `handle,index,total_bytes,data` | 仅冷 artifact 的有序可靠上传 |
+| `LwdGrammarChunkNotify` | 边→云 | `handle,index,total_bytes,data,request_id,prefix_nonce` | 仅冷 artifact 的有序可靠上传；请求身份用于失败返回 |
 | `LwdGrammarStatusNotify` | 云→边 | 请求 id、nonce、错误、锁 | 放行 grammar 或失败当前请求 |
 
 handle 严格为 `mgram_<64位小写SHA-256>` 或 `lgram_<64位小写SHA-256>`，分别表示
-xgrammar 和 guidance。摘要覆盖实际文件字节。raw handle 不使用 JSON 包装，不额外传
-`backend`；后端、cache key 和完整性校验都来自 handle。
+xgrammar 和 guidance。artifact 文件是 `{"payload": ..., "sha256": ...}` envelope；
+handle 和 envelope 中的摘要都对应 canonical JSON payload，而不是 envelope 文件整体的
+自哈希。边编译后和云重组后共用同一个校验器，同时核对 handle、envelope 声明和真实
+payload 摘要。raw handle 不使用 JSON 包装，不额外传 `backend`；后端、cache key 和完整性
+校验都来自 handle。
 
 现有 msgspec 固定字段负责协议语义，`extra` 只保留扩展点；当前 mixed 控制消息没有把
 必需语义藏在动态字段里。原生版本校验和 capability fence 继续负责跨版本拒绝。老版本
@@ -147,7 +163,7 @@ sequenceDiagram
         end
     end
     E->>C: Existing LwdRequestNotify(structured_outputs=raw handle)
-    C->>C: Reassemble, SHA-256 check, atomic publish and request pin
+    C->>C: Reassemble, validate envelope/payload digest, atomic publish and request pin
     C->>B: Native grammar_init(serialized handle)
     alt DP backend conflict, missing handle or compile failure
         C-->>E: GrammarStatus(error_code, locked_backend, error)
@@ -174,8 +190,10 @@ sequenceDiagram
 ## 8. 云端加载与混合 batch
 
 云收到 chunk 后只投现有 input queue；engine 线程校验 handle、要求 chunk 连续，校验
-SHA-256，并通过临时文件、`fsync` 和 `os.replace` 原子发布。非法 chunk 被丢弃并记录，
-不调用全局 `_lwd_fail()`。
+envelope/payload 摘要，并通过临时文件、`fsync` 和 `os.replace` 原子发布。非法 chunk 被
+丢弃并记录，同时通过 `LwdGrammarStatusNotify` 返回该 chunk 携带的请求 id 和 nonce；
+不调用全局 `_lwd_fail()`。旧发送端未携带请求 id 时只记录 chunk 错误，后续 RequestNotify
+仍通过 `missing_handle` 等请求状态结束，不新增兼容消息或重传流程。
 
 RequestNotify 到达后按连接和请求 pin artifact，重建只含
 `serialized_grammar_handle` 的 `StructuredOutputsParams`，然后进入原生
@@ -194,14 +212,19 @@ manager 的 per-DP 状态。
 
 ## 9. 缓存、失败与版本边界
 
-云 artifact 默认限制：单文件 16 MiB、在途重组 32 MiB、未 pin LRU cache 256 MiB。
-正在服务请求的 pin 不参与淘汰；release/连接清理后允许淘汰。连接重新注册会清除边侧
-该连接的已知 handle，云侧也清理对应连接的重组和 pin 状态。
+云 artifact 默认限制：单文件 32 MiB、在途重组 64 MiB、未 pin LRU cache 256 MiB。
+`feature_ctrl.mixed_max_artifact_bytes` 可将单文件上限调至最高 64 MiB；默认在途重组
+上限取 `max(32 MiB, 2 × 单文件上限)`，cache 上限取 `max(256 MiB, 单文件上限)`。
+边在上传前检查同一上限并返回 `too_large`，无 schema 的 `json_object` 若超过默认值，
+需在边云同时调大该字段。正在服务请求的 pin 不参与淘汰；release/连接清理后允许淘汰。
+连接重新注册会清除边侧该连接的已知 handle，云侧也清理对应连接的重组和 pin 状态。
 
 云重启或 cache 淘汰后收到未知 handle，返回 `missing_handle` 并失败当前请求，不触发
 边重传。显式/锁定后端冲突返回 `backend_mismatch` 或 `backend_locked`，摘要或结构错误
-返回 `invalid_artifact`，编译异常返回 `compile_error`。这些错误只清理对应请求，不终止
-其他请求或整个云 DP；既有传输、认证和引擎不变量错误仍按原有范围处理。
+返回 `invalid_artifact`，超限返回 `too_large`，编译异常返回 `compile_error`。边收到
+error status 后 abort 对应请求，并通过既有 `FinishReason.ERROR` 输出发送原因；本地
+planner 拒绝也进入同一请求级错误输出。上述错误只清理对应请求，不终止其他请求或整个
+云 DP；既有传输、认证和引擎不变量错误仍按原有范围处理。
 
 ## 10. 重放一致性与验证边界
 

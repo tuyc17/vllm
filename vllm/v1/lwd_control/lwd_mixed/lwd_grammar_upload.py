@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from vllm.config.lwd import LwdConnectionId
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import lwd_mixed_backend_from_handle
 
-LwdChunkSender = Callable[[LwdConnectionId, str, int, int, bytes], bool]
+LwdChunkSender = Callable[[LwdConnectionId, str, str, int, int, int, bytes], bool]
 LwdRequestSender = Callable[[LwdConnectionId, str, str], bool]
 
 
@@ -16,6 +16,7 @@ LwdRequestSender = Callable[[LwdConnectionId, str, str], bool]
 class _LwdUpload:
     connection: LwdConnectionId
     request_id: str
+    prefix_nonce: int
     handle: str
     payload: bytes
     offset: int = 0
@@ -51,11 +52,12 @@ class LwdGrammarUploadQueue:
         request_id: str,
         handle: str,
         payload: bytes,
+        prefix_nonce: int = 0,
     ) -> None:
         lwd_mixed_backend_from_handle(handle)
         if request_id in self._requests:
             raise ValueError(f"duplicate mixed grammar request: {request_id}")
-        upload = _LwdUpload(connection, request_id, handle, payload)
+        upload = _LwdUpload(connection, request_id, prefix_nonce, handle, payload)
         self._requests[request_id] = upload
         if (connection, handle) in self._known:
             upload.offset = len(payload)
@@ -92,9 +94,11 @@ class LwdGrammarUploadQueue:
                 end = min(upload.offset + self.chunk_size, len(upload.payload))
                 if not self._send_chunk(
                     upload.connection,
+                    upload.request_id,
                     upload.handle,
                     upload.index,
                     len(upload.payload),
+                    upload.prefix_nonce,
                     upload.payload[upload.offset : end],
                 ):
                     break

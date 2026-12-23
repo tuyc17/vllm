@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import hashlib
+import json
 import queue
 from pathlib import Path
 from types import MethodType, SimpleNamespace
@@ -28,7 +29,32 @@ from vllm.v1.request import Request
 
 
 def _artifact(payload: bytes) -> tuple[str, bytes]:
-    return "mgram_" + hashlib.sha256(payload).hexdigest(), payload
+    from mixed_tokenizer.codec import canonical_json
+
+    try:
+        value = json.loads(payload)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        value = payload.decode()
+    payload_raw = canonical_json(value)
+    digest = hashlib.sha256(payload_raw).hexdigest()
+    envelope = canonical_json({"payload": value, "sha256": digest})
+    return "mgram_" + digest, envelope
+
+
+def test_store_derives_memory_limits_from_custom_artifact_limit(tmp_path):
+    limit = 40 * 1024 * 1024
+    store = LwdGrammarArtifactStore(tmp_path, max_artifact_bytes=limit)
+
+    assert store.max_reassembly_bytes >= 2 * limit
+    assert store.max_cached_bytes >= limit
+
+
+def test_store_rejects_self_consistent_envelope_under_wrong_handle(tmp_path):
+    _, payload = _artifact(b"valid")
+    store = LwdGrammarArtifactStore(tmp_path)
+
+    with pytest.raises(LwdGrammarArtifactError, match="digest"):
+        store.accept_chunk("edge-0", "mgram_" + "0" * 64, 0, len(payload), payload)
 
 
 def test_store_reassembles_and_publishes_content_addressed_artifact(tmp_path):
@@ -47,7 +73,8 @@ def test_store_rejects_digest_mismatch_without_publishing(tmp_path):
     store = LwdGrammarArtifactStore(tmp_path)
 
     with pytest.raises(LwdGrammarArtifactError, match="digest") as error:
-        store.accept_chunk("edge-0", handle, 0, len(payload), b"other")
+        tampered = payload.replace(b"valid", b"VALID")
+        store.accept_chunk("edge-0", handle, 0, len(tampered), tampered)
 
     assert error.value.error_code == "invalid_artifact"
     assert not store.contains(handle)
@@ -76,7 +103,7 @@ def test_store_enforces_artifact_limit_before_buffering(tmp_path):
 def test_store_evicts_only_unpinned_lru_entries(tmp_path):
     first_handle, first = _artifact(b"first")
     second_handle, second = _artifact(b"second")
-    store = LwdGrammarArtifactStore(tmp_path, max_cached_bytes=10)
+    store = LwdGrammarArtifactStore(tmp_path, max_cached_bytes=120)
     store.accept_chunk("edge-0", first_handle, 0, len(first), first)
     store.pin("request-0", first_handle)
     store.accept_chunk("edge-0", second_handle, 0, len(second), second)
@@ -108,15 +135,15 @@ def test_upload_pump_observes_backpressure_and_sends_request_last():
     uploads = LwdGrammarUploadQueue(
         send_chunk=send_chunk,
         send_request=send_request,
-        chunk_size=4,
+        chunk_size=len(payload) // 2 + 1,
     )
     uploads.submit("cloud-0", "request-0", handle, payload)
 
     assert uploads.pump(max_chunks=3) == 1
     assert requests == []
-    assert [chunk[2] for chunk in chunks] == [0, 1]
+    assert [chunk[3] for chunk in chunks] == [0, 1]
     assert uploads.pump(max_chunks=3) == 1
-    assert [chunk[2] for chunk in chunks] == [0, 1, 1]
+    assert [chunk[3] for chunk in chunks] == [0, 1, 1]
     assert requests == [("cloud-0", "request-0", handle)]
 
     uploads.submit("cloud-0", "request-1", handle, payload)
@@ -141,7 +168,7 @@ def test_upload_retries_only_request_notify_under_backpressure():
     uploads = LwdGrammarUploadQueue(
         send_chunk=send_chunk,
         send_request=send_request,
-        chunk_size=4,
+        chunk_size=len(payload) // 2 + 1,
     )
     uploads.submit("cloud-0", "request-0", handle, payload)
 
@@ -195,7 +222,7 @@ def test_edge_controller_sends_artifact_then_applies_matching_ready(tmp_path):
         planner=_planner(tmp_path),
         cloud_params=clouds,
         send=send,
-        chunk_size=4,
+        chunk_size=1024,
     )
     request = _remote_request("request-0", nonce=7)
     planned = controller.prepare(request, connection)
@@ -205,6 +232,8 @@ def test_edge_controller_sends_artifact_then_applies_matching_ready(tmp_path):
     controller.pump()
 
     assert isinstance(sent[0][1], LwdGrammarChunkNotify)
+    assert sent[0][1].request_id == request.request_id
+    assert sent[0][1].prefix_nonce == 7
     assert sent[-1][1] is notify
     assert sent[-1][1].structured_outputs == planned.handle
     assert not controller.pending
@@ -270,10 +299,9 @@ class _TrustedFactory:
         backend = route.backend or self.backend
         if backend == "auto":
             backend = "xgrammar"
-        payload = f"{backend}:{spec.kind}".encode()
-        handle = ("mgram_" if backend == "xgrammar" else "lgram_") + hashlib.sha256(
-            payload
-        ).hexdigest()
+        handle, payload = _artifact(f"{backend}:{spec.kind}".encode())
+        if backend == "guidance":
+            handle = handle.replace("mgram_", "lgram_", 1)
         path = self.output_dir / f"{handle}.json"
         path.write_bytes(payload)
         self.calls.append((spec, route.backend, route.target))
@@ -292,7 +320,13 @@ def _cloud_params(*, locked: str = "", profile: str = "profile-0"):
     )
 
 
-def _planner(tmp_path: Path, backend: str = "auto"):
+def _planner(
+    tmp_path: Path,
+    backend: str = "auto",
+    *,
+    disable_any_whitespace: bool = False,
+    max_artifact_bytes: int = 16 * 1024 * 1024,
+):
     from vllm.v1.lwd_control.lwd_mixed.lwd_trusted_planner import (
         LwdTrustedGrammarPlanner,
     )
@@ -302,7 +336,46 @@ def _planner(tmp_path: Path, backend: str = "auto"):
         backend=backend,
         profile_id="profile-0",
         profile_sha256="profile-digest-0",
+        disable_any_whitespace=disable_any_whitespace,
+        max_artifact_bytes=max_artifact_bytes,
     )
+
+
+def test_planner_combines_server_and_request_whitespace_options(tmp_path):
+    server_compact = _planner(tmp_path, disable_any_whitespace=True)
+    request_compact = _planner(tmp_path)
+
+    server_compact.plan(
+        StructuredOutputsParams(json={"type": "object"}),
+        "cloud-0-dp-0",
+        _cloud_params(),
+    )
+    request_compact.plan(
+        StructuredOutputsParams(json={"type": "object"}, disable_any_whitespace=True),
+        "cloud-0-dp-0",
+        _cloud_params(),
+    )
+
+    for planner in (server_compact, request_compact):
+        spec = planner.factory.calls[0][0]
+        assert spec.frontend_options["any_whitespace"] is False
+        assert spec.frontend_options["separators"] == [",", ":"]
+
+
+def test_planner_rejects_oversized_artifact_before_changing_request(tmp_path):
+    from vllm.v1.lwd_control.lwd_mixed.lwd_trusted_planner import (
+        LwdMixedGrammarError,
+    )
+
+    planner = _planner(tmp_path, max_artifact_bytes=4)
+    params = StructuredOutputsParams(regex="[a-z]+")
+
+    with pytest.raises(LwdMixedGrammarError) as error:
+        planner.plan(params, "cloud-0-dp-0", _cloud_params())
+
+    assert error.value.error_code == "too_large"
+    assert params.regex == "[a-z]+"
+    assert params.serialized_grammar_handle is None
 
 
 def test_planner_uses_native_auto_route_and_replaces_constraint(tmp_path):
@@ -312,7 +385,7 @@ def test_planner_uses_native_auto_route_and_replaces_constraint(tmp_path):
     planned = planner.plan(params, "cloud-0-dp-0", _cloud_params())
 
     assert planned.backend == "xgrammar"
-    assert planned.payload == b"xgrammar:regex"
+    assert json.loads(planned.payload)["payload"] == "xgrammar:regex"
     assert params.serialized_grammar_handle == planned.handle
     assert params.regex is None
     assert params._backend == "xgrammar"
@@ -427,14 +500,18 @@ class _CloudManager:
 
 
 def _cloud_controller(
-    tmp_path: Path, *, backend: str = "auto", locked_backend: str = ""
+    tmp_path: Path,
+    *,
+    backend: str = "auto",
+    locked_backend: str = "",
+    max_artifact_bytes: int = 16 * 1024 * 1024,
 ):
     from vllm.v1.lwd_control.lwd_mixed.lwd_cloud_mixed import (
         LwdCloudMixedGrammar,
     )
 
     return LwdCloudMixedGrammar(
-        store=LwdGrammarArtifactStore(tmp_path),
+        store=LwdGrammarArtifactStore(tmp_path, max_artifact_bytes=max_artifact_bytes),
         configured_backend=backend,
         manager=_CloudManager(locked_backend),
         profile_id="profile-0",
@@ -622,6 +699,76 @@ def test_cloud_chunk_dispatch_only_queues_for_engine_thread(tmp_path):
     assert queued[1] == notify
 
 
+def test_cloud_invalid_chunk_returns_request_scoped_status(tmp_path):
+    from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
+    from vllm.v1.lwd_control.lwd_comm.lwd_messages import LwdExtra
+
+    controller = _cloud_controller(tmp_path, max_artifact_bytes=4)
+    engine = _cloud_engine(controller)
+    peer = LwdPeer(0, 0)
+    handle, payload = _artifact(b"too large")
+    notify = LwdGrammarChunkNotify(
+        handle,
+        0,
+        len(payload),
+        payload,
+        request_id="request",
+        prefix_nonce=17,
+    )
+    sent = []
+    failures: list[str] = []
+    engine._lwd_send_until_queued = lambda peer, status: sent.append((peer, status))
+    engine._lwd_fail = failures.append
+
+    engine._lwd_handle_edge_message(peer, notify, LwdExtra())
+
+    assert failures == []
+    assert sent[0][0] == peer
+    status = sent[0][1]
+    assert status.request_id == "request"
+    assert status.prefix_nonce == 17
+    assert status.error_code == "too_large"
+
+
+def test_edge_remote_grammar_error_aborts_request_and_returns_error(tmp_path):
+    from vllm.v1.engine import EngineCoreRequestType, FinishReason
+
+    engine, _, _, selected, _ = _mixed_routing_engine(tmp_path)
+    request = _routing_request()
+    engine.scheduler.requests = {request.request_id: request}
+    engine.scheduler.lwd_edge_abort = lambda request_ids: []
+    finished: list[tuple[str, object]] = []
+
+    def finish_requests(request_ids, status):
+        finished.extend((request_id, status) for request_id in request_ids)
+        for request_id in request_ids:
+            engine.scheduler.requests.pop(request_id, None)
+
+    engine.scheduler.finish_requests = finish_requests
+    outputs = []
+    engine._send_finish_outputs_to_client = lambda *args: outputs.append(args)
+
+    engine._handle_client_request(
+        EngineCoreRequestType.WAKEUP,
+        (
+            selected,
+            LwdGrammarStatusNotify(
+                request.request_id,
+                prefix_nonce=5,
+                error_code="too_large",
+                error="grammar artifact is too large",
+            ),
+        ),
+    )
+
+    assert finished == [(request.request_id, request.status.FINISHED_ABORTED)]
+    assert engine.scheduler.requests == {}
+    request_ids, _, finish_reason, error = outputs[0]
+    assert request_ids == [request.request_id]
+    assert finish_reason is FinishReason.ERROR
+    assert "too large" in error.message
+
+
 def test_cloud_missing_handle_fails_only_request_and_reports_status(tmp_path):
     from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
     from vllm.v1.lwd_control.lwd_comm.lwd_messages import LwdExtra
@@ -758,6 +905,7 @@ def test_gateway_rejects_incompatible_mixed_dp_before_compiling(tmp_path):
     assert request.request_id not in engine.scheduler._lwd_route
     _, reason = engine._lwd_rejection_reasons[request.request_id]
     assert "locked_backend=xgrammar" in reason
+    assert request.abort_immediately
     assert engine.aborts_queue.get_nowait() == [request.request_id]
 
 

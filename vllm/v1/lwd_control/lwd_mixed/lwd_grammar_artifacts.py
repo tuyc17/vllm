@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import hashlib
+import hmac
 import os
 import tempfile
 from collections import OrderedDict
@@ -10,7 +10,7 @@ from pathlib import Path
 
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import lwd_mixed_backend_from_handle
 
-DEFAULT_MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
+DEFAULT_MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 DEFAULT_MAX_REASSEMBLY_BYTES = 32 * 1024 * 1024
 
 
@@ -18,6 +18,33 @@ class LwdGrammarArtifactError(ValueError):
     def __init__(self, error_code: str, message: str) -> None:
         super().__init__(message)
         self.error_code = error_code
+
+
+def validate_grammar_artifact(raw: bytes, handle: str) -> None:
+    from mixed_tokenizer.codec import (
+        digest_json,
+        parse_json,
+        require_keys,
+        require_sha256,
+    )
+
+    try:
+        lwd_mixed_backend_from_handle(handle)
+        envelope = require_keys(
+            parse_json(raw), {"payload", "sha256"}, "grammar envelope"
+        )
+        declared = require_sha256(envelope["sha256"], "grammar envelope checksum")
+        digest = digest_json(envelope["payload"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise LwdGrammarArtifactError(
+            "invalid_artifact", f"invalid grammar artifact: {exc}"
+        ) from exc
+    if not hmac.compare_digest(declared, digest) or not hmac.compare_digest(
+        handle.split("_", 1)[1], digest
+    ):
+        raise LwdGrammarArtifactError(
+            "invalid_artifact", "grammar artifact digest mismatch"
+        )
 
 
 @dataclass
@@ -35,9 +62,15 @@ class LwdGrammarArtifactStore:
         directory: str | Path,
         *,
         max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
-        max_reassembly_bytes: int = DEFAULT_MAX_REASSEMBLY_BYTES,
-        max_cached_bytes: int = 256 * 1024 * 1024,
+        max_reassembly_bytes: int | None = None,
+        max_cached_bytes: int | None = None,
     ) -> None:
+        if max_reassembly_bytes is None:
+            max_reassembly_bytes = max(
+                DEFAULT_MAX_REASSEMBLY_BYTES, 2 * max_artifact_bytes
+            )
+        if max_cached_bytes is None:
+            max_cached_bytes = max(256 * 1024 * 1024, max_artifact_bytes)
         if min(max_artifact_bytes, max_reassembly_bytes, max_cached_bytes) <= 0:
             raise ValueError("mixed grammar storage limits must be positive")
         self.directory = Path(directory)
@@ -121,11 +154,7 @@ class LwdGrammarArtifactStore:
         if len(assembly.data) != total_bytes:
             return False
         raw = bytes(assembly.data)
-        digest = hashlib.sha256(raw).hexdigest()
-        if digest != handle.split("_", 1)[1]:
-            raise LwdGrammarArtifactError(
-                "invalid_artifact", "grammar artifact digest mismatch"
-            )
+        validate_grammar_artifact(raw, handle)
         self._publish(handle, raw)
         del self._assemblies[key]
         return True
