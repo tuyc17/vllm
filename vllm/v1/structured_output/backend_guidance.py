@@ -483,6 +483,16 @@ def serialize_guidance_grammar(
                 s_tag = json.loads(grammar_spec)
             else:
                 s_tag = grammar_spec
+            from vllm.v1.structured_output.structural_tag import (
+                serialize_modern_structural_tag,
+            )
+
+            modern = serialize_modern_structural_tag(
+                s_tag,
+                disable_additional_properties=disable_additional_properties,
+            )
+            if modern is not None:
+                return modern
             triggers: list[str] = s_tag["triggers"]
             tags: list[llguidance.StructTag] = []
             for s in s_tag["structures"]:

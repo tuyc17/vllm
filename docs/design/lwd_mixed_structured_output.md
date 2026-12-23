@@ -52,6 +52,10 @@ guidance 编译要求安装 `desternylin/llguidance` fork（验证基线为 `9ef
 `max_direct_tail_depth`。PyPI 1.7.6、1.11.0 均不提供这些 API；当前公共 PyPI 版本约束
 不能替代该 fork。部署侧需要提供并分发该私有 wheel，不能仅安装公共包后运行 guidance。
 
+目标 vLLM 自带 `structural_tag.py` 和 `minimax_m3_structural_tag.py`，原生与 mixed
+guidance 共用现代 AST 的 grammar 序列化器；legacy `triggers`/`structures` 仍走原有分支。
+当前版本的 `SamplingParams.structural_tag` 是 JSON 字符串，请求体不能直接传对象。
+
 ## 3. 配置
 
 在既有 LWD YAML 中增加：
@@ -252,6 +256,10 @@ error status 后 abort 对应请求，并通过既有 `FinishReason.ERROR` 输�
 planner 拒绝也进入同一请求级错误输出。上述错误只清理对应请求，不终止其他请求或整个
 云 DP；既有传输、认证和引擎不变量错误仍按原有范围处理。
 
+边引擎在 planner 初始化等早期装配阶段失败时，probe manager 可能尚未构造。`shutdown()`
+仅在 manager 存在时清理，保留原始 `FileNotFoundError`、`ImportError` 等异常，避免二次
+`AttributeError` 掩盖真正的启动原因。
+
 ## 10. 重放一致性与验证边界
 
 边云一致性的必要条件是：相同混合 profile 和 grammar 字节、与 handle 一致的后端、
@@ -259,9 +267,16 @@ planner 拒绝也进入同一请求级错误输出。上述错误只清理对应
 logits。边只重放云选出的 token id，因此 grammar 在云侧执行；边不另跑一次可能产生
 不同状态的 grammar 采样。
 
-当前验证以 Windows CPU 单元测试为主，覆盖配置、握手、消息编解码、显式后端注册可见、
-auto 首次锁的多 peer 单次补发、锁更新与在途上传并存、DP 锁、两种 artifact 摘要校验、
-同 schema 并发冷上传的请求级隔离、编译/上传、ready/error、路由失败原因、生命周期和
-raw logits 隔离。B1-B9 修复后的真实边云 E2E、真实模型的两种后端输出一致性、跨机多边
-冷启动并发、冷 artifact 网络耗时，以及 Ascend 910B/C 的 V1/V2、UCX/host、prefix、abort
-和混合负载仍需在目标环境验证。
+黄区已在 `8e2e48a635`、无 shim 条件下验证 B1-B9 修复：xgrammar/guidance 的 c1-c7、
+两种后端流式、同 schema 冷启动并发、同机/跨机多边复用 artifact、锁隔离以及 xgrammar
+`structural_tag`。普通请求和 thinking + JSON 也已通过。这些结果覆盖单 DP、UCX UCP over
+TCP、`lwd_cluster` 动态成员场景，不能外推到其他数据面或多 DP。
+
+Windows CPU 单元测试覆盖配置、握手、消息编解码、显式后端注册可见、auto 首次锁的多 peer
+单次补发、锁更新与在途上传并存、DP 锁、两种 artifact 摘要校验、同 schema 并发冷上传的
+请求级隔离、编译/上传、ready/error、路由失败原因、生命周期和 raw logits 隔离。本轮还验证
+了 legacy/现代 AST 的 guidance `structural_tag` 序列化，以及早期装配失败保留原始异常。
+
+本轮新增两项修复仍需黄区无 shim 复验，重点是 guidance 的真实 `structural_tag` 请求和异常
+启动日志。真实模型的两种后端输出一致性、冷 artifact 网络耗时，以及 Ascend 910B/C 的
+V1/V2、RDMA/`uct`、多 DP、prefix、abort 和长时间混合负载仍未完成验证。

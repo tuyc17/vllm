@@ -370,6 +370,62 @@ def _planner(
     )
 
 
+def test_guidance_compiles_legacy_and_modern_structural_tags():
+    import llguidance
+    from mixed_tokenizer.llguidance_build import serialize_llguidance_grammar
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "enum": ["get_weather"]},
+            "arguments": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+                "additionalProperties": False,
+            },
+        },
+        "required": ["name", "arguments"],
+        "additionalProperties": False,
+    }
+    legacy = {
+        "triggers": ["<tool_call>"],
+        "structures": [
+            {"begin": "<tool_call>", "schema": schema, "end": "</tool_call>"}
+        ],
+    }
+    modern = {
+        "type": "structural_tag",
+        "format": {
+            "type": "tag",
+            "begin": "<tool_call>",
+            "content": {"type": "json_schema", "json_schema": schema},
+            "end": "</tool_call>",
+        },
+    }
+
+    for source in (legacy, modern):
+        serialized = serialize_llguidance_grammar(
+            "structural_tag", json.dumps(source), {}
+        )
+        assert not llguidance.LLMatcher.validate_grammar(serialized)
+        if source is modern:
+            from vllm.v1.structured_output.backend_guidance import (
+                serialize_guidance_grammar,
+            )
+            from vllm.v1.structured_output.backend_types import (
+                StructuredOutputOptions,
+            )
+
+            native = serialize_guidance_grammar(
+                StructuredOutputOptions.STRUCTURAL_TAG,
+                json.dumps(source),
+                True,
+                False,
+            )
+            assert serialized == native
+
+
 def test_planner_combines_server_and_request_whitespace_options(tmp_path):
     server_compact = _planner(tmp_path, disable_any_whitespace=True)
     request_compact = _planner(tmp_path)
@@ -1093,6 +1149,24 @@ def test_gateway_rejects_incompatible_mixed_dp_before_compiling(tmp_path):
     assert "locked_backend=xgrammar" in reason
     assert request.abort_immediately
     assert engine.aborts_queue.get_nowait() == [request.request_id]
+
+
+def test_early_edge_shutdown_preserves_mixed_assembly_failure(monkeypatch):
+    from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_engine import (
+        LwdEdgeEngineCore,
+    )
+    from vllm.v1.lwd_control.control_scheduler.lwd_base_engine import (
+        LwdBaseEngineCore,
+    )
+
+    monkeypatch.setattr(LwdBaseEngineCore, "shutdown", lambda self: None)
+    engine = object.__new__(LwdEdgeEngineCore)
+
+    with pytest.raises(FileNotFoundError, match="missing mixed asset"):
+        try:
+            raise FileNotFoundError("missing mixed asset")
+        finally:
+            engine.shutdown()
 
 
 def test_direct_route_reports_why_all_mixed_dps_are_incompatible(tmp_path):
