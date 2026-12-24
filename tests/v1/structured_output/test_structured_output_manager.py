@@ -98,7 +98,8 @@ class MockEngineReasoner(ParserEngineReasoningAdapter):
         return ReasoningEnd(len(token_ids), False)
 
 
-def test_locked_backend_is_scoped_to_each_manager(tokenizer):
+def test_locked_backend_is_scoped_to_each_manager(tokenizer, caplog):
+    caplog.set_level("INFO", logger="vllm.v1.structured_output")
     first, _ = _build_harness(
         tokenizer, "xgrammar", use_reasoner=False, num_spec_tokens=0
     )
@@ -108,6 +109,15 @@ def test_locked_backend_is_scoped_to_each_manager(tokenizer):
 
     assert first.locked_backend == "xgrammar"
     assert second.locked_backend == "guidance"
+    selected_messages = [
+        record.message
+        for record in caplog.records
+        if "Structured output backend selected" in record.message
+    ]
+    assert selected_messages == [
+        "Structured output backend selected: xgrammar",
+        "Structured output backend selected: guidance",
+    ]
     assert first.use_xgrammar_apply is True
     assert second.use_xgrammar_apply is True
 

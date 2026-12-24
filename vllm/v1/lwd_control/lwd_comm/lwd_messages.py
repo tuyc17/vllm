@@ -331,6 +331,11 @@ class LwdC2eNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg
     finish_reasons: list[int] = []
     """Per request, aligned with `req_ids`: `LWD_NOT_FINISHED` or a
     `FinishReason` value."""
+    error_codes: list[str] = []
+    """Per request, aligned with `req_ids`: the cloud `RequestError` code for
+    requests that finished with an error; empty when none."""
+    error_messages: list[str] = []
+    """Per request, aligned with `error_codes`: the matching error detail."""
     down_seqno: int = -1
     """Channel sequence number of this step's DOWN hidden-state transfer; the
     edge pairs its receive with it."""

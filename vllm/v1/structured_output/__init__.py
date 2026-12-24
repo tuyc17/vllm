@@ -213,6 +213,7 @@ class StructuredOutputManager:
                     f"Unsupported structured output backend: {request_backend}"
                 )
             self.backend_name = request_backend
+            logger.info("Structured output backend selected: %s", request_backend)
 
         if structured_outputs.serialized_grammar_handle is not None:
             if self._mixed_grammar_wait_timeout_s is None:

@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 class LwdGrammarFactory(Protocol):
     backend: str
 
+    def close(self) -> None: ...
+
     def compile(
         self, spec: GrammarSpec, *, route: CompilationRoute
     ) -> dict[str, object]: ...
@@ -74,6 +76,9 @@ class LwdTrustedGrammarPlanner:
         self.profile_sha256 = profile_sha256
         self.disable_any_whitespace = disable_any_whitespace
         self.max_artifact_bytes = max_artifact_bytes
+
+    def close(self) -> None:
+        self.factory.close()
 
     @classmethod
     def from_config(cls, vllm_config: VllmConfig) -> LwdTrustedGrammarPlanner:

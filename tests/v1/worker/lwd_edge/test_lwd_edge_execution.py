@@ -121,6 +121,29 @@ def test_unembed_waits_for_receive_completion_before_lm_head(
     assert output.sampled_token_ids == [[1, 1]]
 
 
+def test_diagnostic_token_passthrough_skips_rank_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    event = _ReceiveEvent()
+    runner = _EdgeRunner(_model_config(tmp_path), event)
+    batch = LwdUnembedBatch(
+        req_ids=["request-a"],
+        num_accept_tokens=[2],
+        recv_num_elements=4,
+        top_id_ths=[[0, 0]],
+        token_ids=[[2, 0]],
+    )
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+    monkeypatch.setattr(
+        torch.accelerator, "current_stream", lambda: torch.Stream(device="cpu")
+    )
+
+    output = runner.execute_lwd_unembed(0, batch)
+
+    assert event.ready
+    assert output.sampled_token_ids == [[2, 0]]
+
+
 def test_zero_row_unembed_skips_transport_and_lm_head(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

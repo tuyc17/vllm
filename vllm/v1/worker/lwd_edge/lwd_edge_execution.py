@@ -487,6 +487,16 @@ class LwdEdgeExecutionMixin:
             )
         tensor.record_stream(torch.accelerator.current_stream())
         _t_tensor = time.monotonic()
+        if batch_meta.token_ids:
+            output = self._lwd_watermarked_output()
+            output.req_ids = list(batch_meta.req_ids)
+            output.req_id_to_index = {
+                req_id: index for index, req_id in enumerate(batch_meta.req_ids)
+            }
+            output.sampled_token_ids = [
+                list(token_ids) for token_ids in batch_meta.token_ids
+            ]
+            return output
         hidden_size = self.model_config.get_hidden_size()
         hidden_states = tensor.view(-1, hidden_size)  # (rows_total, H)
         # lm_head must not be called directly (ParallelLMHead.forward

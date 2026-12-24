@@ -68,7 +68,7 @@ optional 语义继续允许零次 trigger。因此 optional 请求中模型没�
 feature_ctrl:
   mixed_structured_output: true
   mixed_asset_dir: /opt/lwd/mixed       # 仅边需要；云可省略
-  mixed_grammar_wait_timeout_s: 30.0     # 可选，(0, 300] 秒
+  mixed_grammar_wait_timeout_s: 60.0     # 可选，(0, 300] 秒
   mixed_max_artifact_bytes: 33554432     # 可省略；默认 32 MiB，最大 64 MiB
 ```
 
@@ -76,7 +76,7 @@ feature_ctrl:
 | --- | --- | --- |
 | `mixed_structured_output` | `false` | 严格布尔值；控制两端能力和原生/mixed 请求路径 |
 | `mixed_asset_dir` | `null` | 开启后的边必需；必须是非空白字符串 |
-| `mixed_grammar_wait_timeout_s` | `30.0` | 严格浮点数，范围为 `(0, 300]`；约束边侧冷编译进程、上传后 remote grammar 等待及云 grammar 初始化等待，各阶段分别计时 |
+| `mixed_grammar_wait_timeout_s` | `60.0` | 严格浮点数，范围为 `(0, 300]`；约束边侧编译、上传后 remote grammar 等待及云 grammar 初始化等待，各阶段分别计时 |
 | `mixed_max_artifact_bytes` | `33554432` | 可选严格整数，范围为 1 字节至 64 MiB；两端使用同一上传/接收上限 |
 
 边编译 JSON grammar 时，请求级和服务端 `structured_outputs_config` 中的
@@ -214,12 +214,14 @@ sequenceDiagram
 发送队列背压只暂停当前进度。RequestNotify 自身遇到背压时只重试 RequestNotify，
 不重复发送已经完成的 chunks。
 
-边侧冷编译在可终止的 `spawn` 独立进程中执行，EngineCore 不直接调用可能卡死的 Rust
-`prepare_grammar()`。`mixed_grammar_wait_timeout_s` 是编译总 deadline，auto 的候选后端共享
-该预算；超时杀死编译进程并走请求级错误，失败或超时结果不发布缓存。热缓存不启动进程。
+边侧编译在可终止的常驻 `spawn` worker 中执行，EngineCore 不直接调用可能卡死的 Rust
+`prepare_grammar()`。worker 按需启动，复用可信 tokenizer 上下文和两个后端的进程内编译器；
+普通编译异常返回请求级错误后仍可服务后续编译，超时或管道故障则杀死 worker，下次按需重建。
+边引擎 shutdown 会关闭 worker。`mixed_grammar_wait_timeout_s` 默认 60 秒，是编译总 deadline，
+auto 的候选后端共享该预算；失败或超时结果不发布缓存，热缓存不经过 worker。
 LLGuidance 自身的 direct/nested forced-suffix BFS 也必须执行
 `max_direct_tail_states`：此前含 `%json` 的 structural grammar 会绕过普通 grammar 的
-256-state 出口，现在超过上限直接返回 preparation error，不能发布部分 lgram。独立进程是
+256-state 出口，现在超过上限直接返回 preparation error，不能发布部分 lgram。可终止 worker 是
 最后的引擎保护，不能替代编译器内部的有界状态搜索。
 
 同一连接首次看到 handle 时上传 raw bytes；之后命中边侧 `(connection, handle)` 记忆时
@@ -288,14 +290,14 @@ Windows CPU 单元测试覆盖配置、握手、消息编解码、显式后端�
 单次补发、锁更新与在途上传并存、DP 锁、两种 artifact 摘要校验、同 schema 并发冷上传的
 请求级隔离、编译/上传、ready/error、路由失败原因、生命周期和 raw logits 隔离；当前 LWD
 mixed grammar 测试为 40 项。另验证了 legacy/现代 AST 的 guidance `structural_tag` 序列化、
-早期装配失败保留原始异常，以及独立冷编译的结果/异常回传、阻塞进程终止、后续恢复和热缓存
-不重启进程。
+早期装配失败保留原始异常，以及编译 worker 的结果/异常回传、跨编译进程复用、可信上下文
+复用、阻塞进程终止、后续恢复、shutdown 回收和热缓存不经过 worker。
 
 ### B10-B12 本轮结论
 
 - **B11 已定位并修复编译器根因。** 修复前真实 GNU 测试在 `prepare_grammar()` 超过 30 秒；
   修复后同一 structural JSON 用例及完整 `prepare_grammar()` 回归均快速返回明确的状态上限
-  错误。边侧独立冷编译进程是额外保护，不用超时跳过 grammar 或发布不完整 artifact。
+  错误。边侧可终止的常驻编译 worker 是额外保护，不用超时跳过 grammar 或发布不完整 artifact。
 - **B10 已明确 trigger 语义。** required structural tag 的 Rust 回归同时验证合法 tag、
   合法自由前缀、required 下无 trigger 拒绝、optional 下无 trigger 接受、错误 schema 和错误
   闭合拒绝。黄区原有 optional payload 仍需复验模型行为，但不能把“没有触发”直接判为后端
@@ -309,6 +311,12 @@ mixed grammar 测试为 40 项。另验证了 legacy/现代 AST 的 guidance `st
   黄区复验需在同一 prepared choice matcher 消费 `[70]` 后采集 5092 的 mask bit、
   `validate_tokens([5092])`、allowed IDs、`compute_ff_tokens()` 及对应 forced bytes；若
   matcher 拒绝而运行时仍采样 5092，应继续定位云侧 bitmask、调度和边侧重放。
+  新一轮两个后端都出现合法前缀后接任意 token，且云调度器会校验实际采样 token、边调度器直接
+  交付 rank 重放结果，因此必须区分云采样与边重放。只在云侧设置既有诊断开关
+  `VLLM_ASCEND_LWD_EDGE_SKIP_SAMPLE=1` 后，云通过既有 C2E `token_ids` 携带实际采样结果；
+  边仍完成 DOWN receive，但跳过 lm_head/rank 重放并交付这些 token。对同一 B12 payload 做
+  开关对照：若直传后错误消失，继续查边云 logits/rank 一致性；若云 token 本身非法，再查
+  bitmask 和 `accept_tokens()`。该开关仅用于诊断，不改变默认协议或生产路径。
 
 本轮 Rust 回归覆盖 parser 的 B10/B11 两项测试和 scheme3 `stage3` 六项测试；真实 Qwen3.6
 两种后端输出、两个原始 structural payload、6 并发 choice/JSON 和长稳仍需黄区无 shim 复验。
