@@ -128,6 +128,37 @@ def test_store_enforces_artifact_limit_before_buffering(tmp_path):
     assert not store.contains(handle)
 
 
+def test_store_pin_replays_rejection_reason_instead_of_missing_handle(tmp_path):
+    """The chunk pump keeps sending after a rejected chunk, so the failure
+    only surfaces at pin time: it must name the real cause, not the file's
+    absence."""
+    handle, payload = _artifact(b"abcdefgh")
+    store = LwdGrammarArtifactStore(tmp_path)
+
+    with pytest.raises(LwdGrammarArtifactError, match="index"):
+        store.accept_chunk("edge-0", handle, 3, len(payload), payload[2:])
+    with pytest.raises(LwdGrammarArtifactError, match="index"):
+        store.accept_chunk("edge-0", handle, 2, len(payload), payload[2:])
+
+    with pytest.raises(LwdGrammarArtifactError) as error:
+        store.pin("request-0", handle, "edge-0")
+
+    assert error.value.error_code == "invalid_artifact"
+    assert "index" in str(error.value)
+
+
+def test_store_successful_upload_clears_recorded_rejection(tmp_path):
+    handle, payload = _artifact(b"abcdefgh")
+    store = LwdGrammarArtifactStore(tmp_path)
+
+    with pytest.raises(LwdGrammarArtifactError, match="index"):
+        store.accept_chunk("edge-0", handle, 1, len(payload), payload[4:])
+
+    assert store.accept_chunk("edge-0", handle, 0, len(payload), payload)
+    store.pin("request-0", handle, "edge-0")
+    assert store._pins["request-0"] == ("edge-0", handle)
+
+
 def test_store_evicts_only_unpinned_lru_entries(tmp_path):
     first_handle, first = _artifact(b"first")
     second_handle, second = _artifact(b"second")
@@ -313,6 +344,38 @@ def test_edge_controller_lock_error_updates_only_the_cloud_dp(tmp_path):
     assert isinstance(error, Exception)
     assert "locked_backend=guidance" in str(error)
     assert stale.structured_output_request.grammar is None
+
+
+def test_edge_controller_learns_lock_without_matching_request(tmp_path):
+    """A backend_locked echo still updates routing when its request is gone.
+
+    The lock is cloud-DP-scoped and never flips, so a late or dropped-request
+    status is still authoritative for the next request's compilation line."""
+    from vllm.v1.lwd_control.lwd_mixed.lwd_edge_mixed import (
+        LwdEdgeMixedGrammar,
+    )
+
+    connection = LwdConnectionId(0, 0, 0)
+    clouds = {connection: _cloud_params()}
+    controller = LwdEdgeMixedGrammar(
+        planner=_planner(tmp_path),
+        cloud_params=clouds,
+        send=lambda *args: True,
+    )
+
+    assert not controller.handle_status(
+        connection,
+        LwdGrammarStatusNotify(
+            "gone",
+            prefix_nonce=9,
+            error_code="backend_locked",
+            locked_backend="xgrammar",
+            error="request requires guidance, but cloud DP locked xgrammar",
+        ),
+        {},
+    )
+
+    assert clouds[connection].structured_output_locked_backend == "xgrammar"
 
 
 class _TrustedFactory:
@@ -1199,3 +1262,103 @@ def test_direct_route_filters_incompatible_dp_and_sends_locked_backend(tmp_path)
     assert isinstance(sent[-1][1], LwdRequestNotify)
     assert sent[-1][1].structured_outputs.startswith("lgram_")
     assert all(item[0] != engine._lwd_clouds[locked] for item in sent)
+
+
+def _prefix_waiter_engine(tmp_path: Path):
+    from vllm.v1.engine import EngineCoreRequestType
+    from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_engine import (
+        LwdEdgeEngineCore,
+    )
+    from vllm.v1.lwd_control.lwd_mixed.lwd_edge_mixed import LwdEdgeMixedGrammar
+
+    connection = LwdConnectionId(0, 0, 0)
+    clouds = {connection: _cloud_params()}
+    engine = object.__new__(LwdEdgeEngineCore)
+    engine._lwd_mixed = LwdEdgeMixedGrammar(
+        planner=_planner(tmp_path), cloud_params=clouds, send=lambda *args: True
+    )
+    engine.scheduler = SimpleNamespace(requests={})
+    engine._lwd_prefix_control = SimpleNamespace(pending={})
+    engine._lwd_rejection_reasons = {}
+    engine.aborts_queue = queue.Queue()
+    return engine, connection, clouds
+
+
+def test_grammar_failure_fails_prefix_waiter_with_request_error(tmp_path):
+    """A cloud-rejected request never reaches the cloud's ADD: no prefix
+    READY ever fires, so handle_status drops the failure and the 60s READY
+    timeout used to turn it into a bare abort. The waiter must fail fast
+    through the abort channel's rejection path instead."""
+    from vllm.v1.engine import EngineCoreRequestType
+
+    engine, connection, clouds = _prefix_waiter_engine(tmp_path)
+    request = _remote_request("request-0", nonce=7)
+    engine._lwd_prefix_control.pending["request-0"] = (request, Mock())
+
+    engine._handle_client_request(
+        EngineCoreRequestType.WAKEUP,
+        (
+            connection,
+            LwdGrammarStatusNotify(
+                "request-0",
+                prefix_nonce=7,
+                error_code="backend_locked",
+                locked_backend="xgrammar",
+                error="request requires guidance, but cloud DP locked xgrammar",
+            ),
+        ),
+    )
+
+    assert engine.aborts_queue.get_nowait() == ["request-0"]
+    client_index, reason = engine._lwd_rejection_reasons["request-0"]
+    assert client_index == request.client_index
+    assert "locked xgrammar" in reason
+    # The same status also taught the controller the lock for routing.
+    assert clouds[connection].structured_output_locked_backend == "xgrammar"
+
+
+def test_grammar_failure_ignores_prefix_waiter_of_stale_generation(tmp_path):
+    from vllm.v1.engine import EngineCoreRequestType
+
+    engine, connection, _ = _prefix_waiter_engine(tmp_path)
+    request = _remote_request("request-0", nonce=7)
+    engine._lwd_prefix_control.pending["request-0"] = (request, Mock())
+
+    engine._handle_client_request(
+        EngineCoreRequestType.WAKEUP,
+        (
+            connection,
+            LwdGrammarStatusNotify(
+                "request-0",
+                prefix_nonce=6,
+                error_code="backend_locked",
+                locked_backend="xgrammar",
+                error="stale generation",
+            ),
+        ),
+    )
+
+    assert engine.aborts_queue.empty()
+    assert "request-0" not in engine._lwd_rejection_reasons
+
+
+def test_grammar_failure_for_unknown_request_only_logs(tmp_path):
+    from vllm.v1.engine import EngineCoreRequestType
+
+    engine, connection, _ = _prefix_waiter_engine(tmp_path)
+
+    engine._handle_client_request(
+        EngineCoreRequestType.WAKEUP,
+        (
+            connection,
+            LwdGrammarStatusNotify(
+                "gone",
+                prefix_nonce=1,
+                error_code="missing_handle",
+                error="serialized grammar handle is not cached",
+            ),
+        ),
+    )
+
+    assert engine.aborts_queue.empty()
+    assert engine._lwd_rejection_reasons == {}

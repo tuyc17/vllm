@@ -830,6 +830,40 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         )
         self.aborts_queue.put_nowait([request.request_id])
 
+    def _lwd_fail_prefix_waiter(self, status: LwdGrammarStatusNotify) -> None:
+        """A grammar failure for a request the scheduler has never seen.
+
+        A cloud-rejected request never reaches the cloud's native ADD, so its
+        prefix READY never fires and the request stays parked in prefix
+        negotiation: handle_status drops the failure (the request is not in
+        the scheduler) and the 60s READY timeout would turn the real error
+        into a bare abort. Route it through the abort channel's rejection
+        path instead: prepare_abort enqueues the waiter, abort_requests
+        finishes it with the saved reason as a request error.
+        """
+        if status.request_id in self.scheduler.requests:
+            # Known: handle_status already applied the failure (or the
+            # request is cancelling); a stale echo must not re-reject it.
+            return
+        control = getattr(self, "_lwd_prefix_control", None)
+        if control is None:
+            return
+        pending = control.pending.get(status.request_id)
+        if pending is None:
+            lwd_logger.warning(
+                "[LWD][edge] grammar failure for unknown request req=%s "
+                "code=%s: %s",
+                status.request_id,
+                status.error_code,
+                status.error,
+            )
+            return
+        request = pending[0]
+        if status.prefix_nonce != getattr(request, "lwd_prefix_nonce", 0):
+            return
+        reason = status.error or status.error_code or "cloud grammar failure"
+        self._lwd_reject_after_enqueue(request, reason)
+
     def _lwd_admit_and_notify(
         self,
         request: Request,
@@ -953,14 +987,17 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             mixed = getattr(self, "_lwd_mixed", None)
             if mixed is not None:
                 connection, status = request
-                if mixed.handle_status(
+                handled = mixed.handle_status(
                     connection, status, self.scheduler.requests
-                ) and (status.error_code or status.error):
+                )
+                if handled and (status.error_code or status.error):
                     self._lwd_rejection_reasons[status.request_id] = (
                         self.scheduler.requests[status.request_id].client_index,
                         status.error or status.error_code,
                     )
                     self.abort_requests([status.request_id])
+                elif not handled and (status.error_code or status.error):
+                    self._lwd_fail_prefix_waiter(status)
             return
         control = getattr(self, "_lwd_prefix_control", None)
         if control is not None and control.handle_client_request(request_type, request):

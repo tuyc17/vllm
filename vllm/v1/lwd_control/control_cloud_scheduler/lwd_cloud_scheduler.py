@@ -51,7 +51,7 @@ from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
     from vllm.v1.engine import EngineCoreOutputs
-    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.outputs import ModelRunnerOutput, RequestError
 
 LwdDownCarrier = tuple[torch.Tensor, list[str], int, int]
 """Finished entry of ModelRunnerOutput.lwd_down_carriers harvested by the
@@ -605,6 +605,9 @@ class LwdCloudScheduler(LwdBaseScheduler):
             token_ids = LwdControlDiag.bypass_token_payload(
                 meta.req_ids, engine_core_outputs
             )
+        error_codes, error_messages = self._lwd_c2e_error_details(
+            meta.req_ids, engine_core_outputs
+        )
         self.pending_c2e.append(
             LwdC2eNotify(
                 hidden_num_elements=meta.hidden_num_elements,
@@ -612,6 +615,8 @@ class LwdCloudScheduler(LwdBaseScheduler):
                 num_accepted_tokens=meta.num_accepted_tokens,
                 req_ids=meta.req_ids,
                 finish_reasons=finish_reasons,
+                error_codes=error_codes,
+                error_messages=error_messages,
                 down_seqno=meta.down_seqno,
                 token_ids=token_ids,
                 prefix_nonces=self._lwd_c2e_prefix_nonces(meta.req_ids, nonce_snapshot),
@@ -632,6 +637,9 @@ class LwdCloudScheduler(LwdBaseScheduler):
             rows_by_edge.setdefault(edge_id, {})[request_id] = token_ids
         for edge_rows in rows_by_edge.values():
             request_ids = list(edge_rows)
+            error_codes, error_messages = self._lwd_c2e_error_details(
+                request_ids, engine_core_outputs
+            )
             self.pending_c2e.append(
                 LwdC2eNotify(
                     hidden_num_elements=0,
@@ -641,6 +649,8 @@ class LwdCloudScheduler(LwdBaseScheduler):
                     finish_reasons=self._lwd_c2e_finish_reasons(
                         request_ids, engine_core_outputs
                     ),
+                    error_codes=error_codes,
+                    error_messages=error_messages,
                     down_seqno=-1,
                     token_ids=[edge_rows[request_id] for request_id in request_ids],
                     prefix_nonces=self._lwd_c2e_prefix_nonces(
@@ -684,3 +694,26 @@ class LwdCloudScheduler(LwdBaseScheduler):
             for request_id in outputs.finished_requests or ():
                 reasons.setdefault(request_id, int(FinishReason.ABORT))
         return [reasons.get(request_id, LWD_NOT_FINISHED) for request_id in request_ids]
+
+    @staticmethod
+    def _lwd_c2e_error_details(
+        request_ids: list[str], engine_core_outputs: dict[int, EngineCoreOutputs]
+    ) -> tuple[list[str], list[str]]:
+        """Per-request RequestError detail, aligned with `request_ids`.
+
+        The native output already separates error finishes (FinishReason.ERROR
+        with a RequestError) from cancellations; the C2E finish codes alone
+        lose the error's code and message, so they travel next to them.
+        """
+        details: dict[str, RequestError] = {}
+        for outputs in engine_core_outputs.values():
+            for out in outputs.outputs:
+                if out.error is not None:
+                    details.setdefault(out.request_id, out.error)
+        codes: list[str] = []
+        messages: list[str] = []
+        for request_id in request_ids:
+            error = details.get(request_id)
+            codes.append(error.code if error is not None else "")
+            messages.append(error.message if error is not None else "")
+        return codes, messages

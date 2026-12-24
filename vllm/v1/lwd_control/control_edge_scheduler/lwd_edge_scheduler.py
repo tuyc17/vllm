@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 
 from vllm.config.lwd import LwdConnectionId
 from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.outputs import RequestError
 from vllm.v1.core.sched.output import (
     LwdBatch,
     LwdBatchType,
@@ -756,6 +757,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                     request_id,
                     sampled_token_ids,
                     finish_reason=finish_reason,
+                    error=self._lwd_c2e_request_error(notify, index, finish_reason),
                 )
             )
             if finished_now:
@@ -769,6 +771,27 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         fail-fast."""
         code = notify.finish_reasons[index]
         return None if code == LWD_NOT_FINISHED else FinishReason(code)
+
+    @staticmethod
+    def _lwd_c2e_request_error(
+        notify: LwdC2eNotify, index: int, finish_reason: FinishReason | None
+    ) -> RequestError | None:
+        """The cloud's error detail for an ERROR-finished row, or None.
+
+        Cancellations (ABORT) carry no error by contract; every other finish
+        without a detail stays a plain finish so the client sees exactly
+        what the cloud decided.
+        """
+        if finish_reason != FinishReason.ERROR or not notify.error_codes:
+            return None
+        if index >= len(notify.error_codes) or not notify.error_codes[index]:
+            return None
+        message = (
+            notify.error_messages[index]
+            if index < len(notify.error_messages)
+            else ""
+        )
+        return RequestError(code=notify.error_codes[index], message=message)
 
     @staticmethod
     def _lwd_grammar_ready(request: Request) -> bool:

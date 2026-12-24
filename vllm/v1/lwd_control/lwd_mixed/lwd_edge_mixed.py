@@ -127,14 +127,9 @@ class LwdEdgeMixedGrammar:
         status: LwdGrammarStatusNotify,
         requests: dict[str, Request],
     ) -> bool:
-        request = requests.get(status.request_id)
-        if request is None:
-            return False
-        structured = request.structured_output_request
-        if structured is None or not structured.uses_remote_grammar:
-            return False
-        if status.prefix_nonce != getattr(request, "lwd_prefix_nonce", 0):
-            return False
+        # The lock is per cloud DP and never flips once set, so learn it from
+        # any backend_locked status even when its request is already gone or
+        # still parked outside the scheduler: the next request routes by it.
         if status.error_code == "backend_locked" and status.locked_backend in {
             "xgrammar",
             "guidance",
@@ -144,6 +139,14 @@ class LwdEdgeMixedGrammar:
                 self.cloud_params[connection] = msgspec.structs.replace(
                     cloud, structured_output_locked_backend=status.locked_backend
                 )
+        request = requests.get(status.request_id)
+        if request is None:
+            return False
+        structured = request.structured_output_request
+        if structured is None or not structured.uses_remote_grammar:
+            return False
+        if status.prefix_nonce != getattr(request, "lwd_prefix_nonce", 0):
+            return False
         if not status.error_code and not status.error:
             return structured.mark_remote_grammar_ready()
         error = LwdMixedGrammarError(

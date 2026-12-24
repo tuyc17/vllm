@@ -4,6 +4,7 @@
 import hashlib
 import hmac
 import os
+import sys
 import tempfile
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -13,6 +14,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import lwd_mixed_backend_from_han
 
 DEFAULT_MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 DEFAULT_MAX_REASSEMBLY_BYTES = 32 * 1024 * 1024
+_MAX_REMEMBERED_REJECTIONS = 64
 
 
 class LwdGrammarArtifactError(ValueError):
@@ -89,6 +91,10 @@ class LwdGrammarArtifactStore:
         self._assemblies: dict[tuple[str, str, str, int], _LwdAssembly] = {}
         self._pins: dict[str, tuple[str, str]] = {}
         self._cache: OrderedDict[str, int] = OrderedDict()
+        # First upload rejection per handle: the chunk pump keeps sending
+        # after a rejected chunk, so the edge only learns the real reason at
+        # pin time. Without it every rejection surfaces as missing_handle.
+        self._rejections: dict[str, LwdGrammarArtifactError] = {}
         for path in self.directory.glob("[ml]gram_*.json"):
             handle = path.stem
             try:
@@ -127,7 +133,20 @@ class LwdGrammarArtifactStore:
             return self._accept_chunk(key, index, total_bytes, data)
         except Exception:
             self._assemblies.pop(key, None)
+            self._remember_rejection(handle)
             raise
+
+    def _remember_rejection(self, handle: str) -> None:
+        # The first rejection holds the root cause; later chunks of the same
+        # failed upload fail with sequence errors that only echo it.
+        error = sys.exc_info()[1]
+        if handle in self._rejections or not isinstance(
+            error, LwdGrammarArtifactError
+        ):
+            return
+        self._rejections[handle] = error
+        while len(self._rejections) > _MAX_REMEMBERED_REJECTIONS:
+            self._rejections.pop(next(iter(self._rejections)))
 
     def _accept_chunk(
         self,
@@ -192,10 +211,14 @@ class LwdGrammarArtifactStore:
                 raise
         self._cache[handle] = len(raw)
         self._cache.move_to_end(handle)
+        self._rejections.pop(handle, None)
         self.evict()
 
     def pin(self, request_id: str, handle: str, connection: str = "") -> None:
         if not self.contains(handle):
+            rejection = self._rejections.get(handle)
+            if rejection is not None:
+                raise rejection
             raise LwdGrammarArtifactError(
                 "missing_handle", "serialized grammar handle is not cached"
             )
