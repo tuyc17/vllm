@@ -112,6 +112,7 @@ class LwdTrustedGrammarPlanner:
         )
         output_dir.mkdir(parents=True, exist_ok=True)
         artifact = root / "runtime" / "mixed_tokenizer.json"
+        features = lwd_config.topology.feature_ctrl
         factory = TrustedGrammarFactory(
             source_dir=Path(source_dir),
             artifact=artifact,
@@ -120,8 +121,8 @@ class LwdTrustedGrammarPlanner:
             output_dir=output_dir,
             backend=backend,
             native_options=recover_native_options(Path(source_dir), artifact),
+            compile_timeout_s=features.mixed_grammar_wait_timeout_s,
         )
-        features = lwd_config.topology.feature_ctrl
         return cls(
             factory=factory,
             backend=backend,

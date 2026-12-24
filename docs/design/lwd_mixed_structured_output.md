@@ -55,6 +55,10 @@ guidance 编译要求安装 `desternylin/llguidance` fork（验证基线为 `9ef
 目标 vLLM 自带 `structural_tag.py` 和 `minimax_m3_structural_tag.py`，原生与 mixed
 guidance 共用现代 AST 的 grammar 序列化器；legacy `triggers`/`structures` 仍走原有分支。
 当前版本的 `SamplingParams.structural_tag` 是 JSON 字符串，请求体不能直接传对象。
+legacy structural tag 的 `required_structure=true` 将 `start: (tag_0)* tag_end` 改为
+`start: tag_0 tag_end`，要求至少出现一次完整 tag，同时仍允许 tag 前的自由文本；默认
+optional 语义继续允许零次 trigger。因此 optional 请求中模型没有输出 trigger 不代表约束
+失效，端到端验证应使用 required 语义并检查合法 tag、错误 schema 和错误闭合。
 
 ## 3. 配置
 
@@ -72,7 +76,7 @@ feature_ctrl:
 | --- | --- | --- |
 | `mixed_structured_output` | `false` | 严格布尔值；控制两端能力和原生/mixed 请求路径 |
 | `mixed_asset_dir` | `null` | 开启后的边必需；必须是非空白字符串 |
-| `mixed_grammar_wait_timeout_s` | `30.0` | 严格浮点数，范围为 `(0, 300]`，覆盖编译、上传和云初始化等待 |
+| `mixed_grammar_wait_timeout_s` | `30.0` | 严格浮点数，范围为 `(0, 300]`；约束边侧冷编译进程、上传后 remote grammar 等待及云 grammar 初始化等待，各阶段分别计时 |
 | `mixed_max_artifact_bytes` | `33554432` | 可选严格整数，范围为 1 字节至 64 MiB；两端使用同一上传/接收上限 |
 
 边编译 JSON grammar 时，请求级和服务端 `structured_outputs_config` 中的
@@ -210,6 +214,14 @@ sequenceDiagram
 发送队列背压只暂停当前进度。RequestNotify 自身遇到背压时只重试 RequestNotify，
 不重复发送已经完成的 chunks。
 
+边侧冷编译在可终止的 `spawn` 独立进程中执行，EngineCore 不直接调用可能卡死的 Rust
+`prepare_grammar()`。`mixed_grammar_wait_timeout_s` 是编译总 deadline，auto 的候选后端共享
+该预算；超时杀死编译进程并走请求级错误，失败或超时结果不发布缓存。热缓存不启动进程。
+LLGuidance 自身的 direct/nested forced-suffix BFS 也必须执行
+`max_direct_tail_states`：此前含 `%json` 的 structural grammar 会绕过普通 grammar 的
+256-state 出口，现在超过上限直接返回 preparation error，不能发布部分 lgram。独立进程是
+最后的引擎保护，不能替代编译器内部的有界状态搜索。
+
 同一连接首次看到 handle 时上传 raw bytes；之后命中边侧 `(connection, handle)` 记忆时
 只发送 handle。没有压缩/解压阶段，冷请求的代价是实际 artifact 大小和分片开销，热请求
 增加的是定长 handle 及一次 ready/error 状态消息。具体模型和后端的冷产物大小及网络
@@ -274,9 +286,31 @@ TCP、`lwd_cluster` 动态成员场景，不能外推到其他数据面或多 DP
 
 Windows CPU 单元测试覆盖配置、握手、消息编解码、显式后端注册可见、auto 首次锁的多 peer
 单次补发、锁更新与在途上传并存、DP 锁、两种 artifact 摘要校验、同 schema 并发冷上传的
-请求级隔离、编译/上传、ready/error、路由失败原因、生命周期和 raw logits 隔离。本轮还验证
-了 legacy/现代 AST 的 guidance `structural_tag` 序列化，以及早期装配失败保留原始异常。
+请求级隔离、编译/上传、ready/error、路由失败原因、生命周期和 raw logits 隔离；当前 LWD
+mixed grammar 测试为 40 项。另验证了 legacy/现代 AST 的 guidance `structural_tag` 序列化、
+早期装配失败保留原始异常，以及独立冷编译的结果/异常回传、阻塞进程终止、后续恢复和热缓存
+不重启进程。
 
-本轮新增两项修复仍需黄区无 shim 复验，重点是 guidance 的真实 `structural_tag` 请求和异常
-启动日志。真实模型的两种后端输出一致性、冷 artifact 网络耗时，以及 Ascend 910B/C 的
-V1/V2、RDMA/`uct`、多 DP、prefix、abort 和长时间混合负载仍未完成验证。
+### B10-B12 本轮结论
+
+- **B11 已定位并修复编译器根因。** 修复前真实 GNU 测试在 `prepare_grammar()` 超过 30 秒；
+  修复后同一 structural JSON 用例及完整 `prepare_grammar()` 回归均快速返回明确的状态上限
+  错误。边侧独立冷编译进程是额外保护，不用超时跳过 grammar 或发布不完整 artifact。
+- **B10 已明确 trigger 语义。** required structural tag 的 Rust 回归同时验证合法 tag、
+  合法自由前缀、required 下无 trigger 拒绝、optional 下无 trigger 接受、错误 schema 和错误
+  闭合拒绝。黄区原有 optional payload 仍需复验模型行为，但不能把“没有触发”直接判为后端
+  错误。
+- **B12 尚未定位真机根因。** `bind_native()` 已有 `verify_native_trie()` 逐 ID 比较原生与
+  置换后的混合 token bytes，无需重复增加一份全量校验。新增 toy 回归完整经过 artifact
+  binding、`prepare_grammar()`、lgram 导出/导入和 deployed matcher；含 ASCII `en` 与西里尔
+  `ен` 的非恒等字节置换词表中，消费 `g` 后原生/混合逐 ID mask 一致，两个非法后缀均被
+  mask 和实际消费拒绝，16 个 matcher 并发重复取 mask 也一致。该结果没有复现 Qwen3.6 的
+  `gен`，不能据此宣称 B12 已修，也不能仅凭 xgrammar 对照通过就断定是 lgram 制品错误。
+  黄区复验需在同一 prepared choice matcher 消费 `[70]` 后采集 5092 的 mask bit、
+  `validate_tokens([5092])`、allowed IDs、`compute_ff_tokens()` 及对应 forced bytes；若
+  matcher 拒绝而运行时仍采样 5092，应继续定位云侧 bitmask、调度和边侧重放。
+
+本轮 Rust 回归覆盖 parser 的 B10/B11 两项测试和 scheme3 `stage3` 六项测试；真实 Qwen3.6
+两种后端输出、两个原始 structural payload、6 并发 choice/JSON 和长稳仍需黄区无 shim 复验。
+冷 artifact 网络耗时，以及 Ascend 910B/C 的 V1/V2、RDMA/`uct`、多 DP、prefix、abort 和
+混合负载同样未完成验证。
