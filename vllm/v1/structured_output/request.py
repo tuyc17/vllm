@@ -71,6 +71,9 @@ class StructuredOutputRequest:
     _remote_grammar_ready: bool = dataclasses.field(
         default=False, init=False, repr=False
     )
+    _replay_grammar: StructuredOutputGrammar | None = dataclasses.field(
+        default=None, init=False, repr=False
+    )
 
     @staticmethod
     def from_sampling_params(
@@ -127,6 +130,8 @@ class StructuredOutputRequest:
         if not self._remote_grammar or self._cancelled:
             return False
         self._grammar = error
+        _close_grammar(self._replay_grammar)
+        self._replay_grammar = None
         return True
 
     def arm_grammar_wait_deadline(
@@ -159,6 +164,8 @@ class StructuredOutputRequest:
             grammar.add_done_callback(_discard_completed_grammar)
         else:
             _close_grammar(grammar)
+        _close_grammar(self._replay_grammar)
+        self._replay_grammar = None
 
     @property
     def cancelled(self) -> bool:
@@ -188,6 +195,19 @@ class StructuredOutputRequest:
                 _close_grammar(grammar)
             return
         self._grammar = grammar
+
+    @property
+    def replay_grammar(self) -> StructuredOutputGrammar | None:
+        return None if self._cancelled else self._replay_grammar
+
+    @replay_grammar.setter
+    def replay_grammar(self, grammar: StructuredOutputGrammar) -> None:
+        if self._cancelled:
+            _close_grammar(grammar)
+            return
+        if self._replay_grammar is not grammar:
+            _close_grammar(self._replay_grammar)
+        self._replay_grammar = grammar
 
     @functools.cached_property
     def structured_output_key(self) -> StructuredOutputKey:

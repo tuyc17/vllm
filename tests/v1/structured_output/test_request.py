@@ -94,3 +94,28 @@ def test_remote_grammar_failure_is_visible_to_native_error_path():
     assert req.is_grammar_ready
     assert isinstance(req.grammar, ValueError)
     assert "locked_backend=guidance" in str(req.grammar)
+
+
+def test_replay_grammar_is_independent_and_closed_on_cancel():
+    class ClosableGrammar:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    req = StructuredOutputRequest(params=StructuredOutputsParams(regex="a+"))
+    req.wait_for_remote_grammar(1.0, now=10.0)
+    replay = ClosableGrammar()
+
+    req.replay_grammar = replay
+
+    assert req.replay_grammar is replay
+    assert req.grammar is None
+    assert not req.is_grammar_ready
+    assert req.mark_remote_grammar_ready()
+    assert req.is_grammar_ready
+
+    req.cancel()
+
+    assert replay.closed
+    assert req.replay_grammar is None

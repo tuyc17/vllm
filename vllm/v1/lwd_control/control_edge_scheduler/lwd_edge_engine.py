@@ -102,6 +102,7 @@ from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_edge_runtime import (
 )
 from vllm.v1.lwd_control.lwd_exceptions import LwdTransferFailedError
 from vllm.v1.lwd_control.lwd_mixed.lwd_edge_mixed import LwdEdgeMixedGrammar
+from vllm.v1.lwd_control.lwd_mixed.lwd_replay import LwdMixedReplay
 from vllm.v1.lwd_control.lwd_mixed.lwd_trusted_planner import (
     LwdMixedGrammarError,
     LwdTrustedGrammarPlanner,
@@ -189,6 +190,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             self._lwd_mixed = LwdEdgeMixedGrammar(
                 planner=LwdTrustedGrammarPlanner.from_config(self.vllm_config),
                 cloud_params=self._lwd_cloud_params,
+                replay=LwdMixedReplay(self.vllm_config),
                 send=self._lwd_try_send,
             )
         gateway = self.lwd_config.topology.gateway

@@ -28,6 +28,7 @@ from vllm.v1.lwd_control.lwd_mixed.lwd_trusted_planner import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.lwd_control.lwd_mixed.lwd_replay import LwdMixedReplay
     from vllm.v1.request import Request
 
 LwdMixedSend = Callable[[LwdConnectionId, LwdEdgeToCloudMessage, LwdExtra | None], bool]
@@ -41,10 +42,12 @@ class LwdEdgeMixedGrammar:
         *,
         planner: LwdTrustedGrammarPlanner,
         cloud_params: dict[LwdConnectionId, LwdCloudParamsNotify],
+        replay: LwdMixedReplay | None = None,
         send: LwdMixedSend,
         chunk_size: int = 256 * 1024,
     ) -> None:
         self.planner = planner
+        self.replay = replay
         self.cloud_params = cloud_params
         self._send = send
         self._pending_notifies: dict[
@@ -57,7 +60,11 @@ class LwdEdgeMixedGrammar:
         )
 
     def close(self) -> None:
-        self.planner.close()
+        try:
+            self.planner.close()
+        finally:
+            if self.replay is not None:
+                self.replay.close()
 
     @property
     def pending(self) -> bool:
@@ -75,7 +82,20 @@ class LwdEdgeMixedGrammar:
             raise LwdMixedGrammarError(
                 "cloud_unavailable", f"no cloud parameters for {connection}"
             )
-        return self.planner.plan(structured, connection, cloud)
+        planned = self.planner.plan(structured, connection, cloud)
+        if self.replay is not None:
+            try:
+                grammar = self.replay.compile(request, planned)
+            except Exception as exc:
+                raise LwdMixedGrammarError(
+                    "replay_compile_error",
+                    f"failed to create request-local replay matcher: {exc}",
+                    locked_backend=planned.backend,
+                ) from exc
+            structured_request = request.structured_output_request
+            assert structured_request is not None
+            structured_request.replay_grammar = grammar
+        return planned
 
     def validate_cloud(self, connection: LwdConnectionId) -> None:
         cloud = self.cloud_params.get(connection)

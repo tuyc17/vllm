@@ -122,8 +122,8 @@ def apply_grammar_bitmask(
     grammar_output: GrammarOutput,
     input_batch: InputBatch,
     logits: torch.Tensor,
-) -> None:
-    """Apply grammar bitmask to output logits of the model with xgrammar function.
+) -> torch.Tensor:
+    """Apply and return the device bitmask aligned with the logit rows.
 
     Args:
         scheduler_output (SchedulerOutput): The result of engine scheduling.
@@ -189,7 +189,7 @@ def apply_grammar_bitmask(
     if not grammar_output.use_xgrammar_apply:
         indices = None if skip_out_indices else out_indices
         _apply_grammar_bitmask_torch(logits, grammar_bitmask, indices)
-        return
+        return grammar_bitmask
 
     if not logits.is_cpu:
         index_tensor = None
@@ -202,7 +202,7 @@ def apply_grammar_bitmask(
             )
 
         xgr.apply_token_bitmask_inplace(logits, grammar_bitmask, indices=index_tensor)
-        return
+        return grammar_bitmask
 
     # CPU case, use list for indices.
     indices = None if skip_out_indices else out_indices
@@ -216,6 +216,7 @@ def apply_grammar_bitmask(
         logits.copy_(logits_fp32.to(logits.dtype))
     else:
         xgr.apply_token_bitmask_inplace(logits, grammar_bitmask, indices=indices)
+    return grammar_bitmask
 
 
 class OutlinesVocabulary:

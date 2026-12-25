@@ -616,6 +616,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                 if req_ids
                 else {}
             )
+            sampled, replay_errors, replayed = self._lwd_replay_tokens(notify, sampled)
             if lwd_logger.isEnabledFor(logging.DEBUG):
                 lwd_logger.debug(
                     "[LWD][replay-trace] edge down_seqno=%d request_ids=%s "
@@ -625,7 +626,12 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                     [sampled.get(request_id, []) for request_id in notify.req_ids],
                     notify.top_id_ths,
                 )
-            outputs, finished = self._lwd_deliver_unembed(notify, sampled)
+            outputs, finished = self._lwd_deliver_unembed(
+                notify,
+                sampled,
+                replay_errors=replay_errors,
+                replayed_request_ids=replayed,
+            )
         # EMBED batches have no local accounting: progress was advanced
         # optimistically during scheduling.
         self._lwd_release_expired_admission_metadata()
@@ -664,8 +670,84 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             return "error"
         return "deliver"
 
-    def _lwd_deliver_unembed(
+    def _lwd_replay_tokens(
         self, notify: LwdC2eNotify, sampled_token_map: dict[str, list[int]]
+    ) -> tuple[dict[str, list[int]], dict[str, RequestError], set[str]]:
+        recovered = {
+            request_id: list(sampled_token_map.get(request_id, []))
+            for request_id in notify.req_ids
+        }
+        errors: dict[str, RequestError] = {}
+        replayed_request_ids: set[str] = set()
+        for index, request_id in enumerate(notify.req_ids):
+            request = self.requests.get(request_id)
+            if request is None or request.is_finished():
+                continue
+            if notify.prefix_nonces and notify.prefix_nonces[index] != getattr(
+                request, "lwd_prefix_nonce", 0
+            ):
+                continue
+            raw_tokens = recovered[request_id]
+            codes = notify.top_id_ths[index]
+            structured = request.structured_output_request
+            if structured is None or not structured.uses_remote_grammar:
+                if any(code < 0 for code in codes):
+                    errors[request_id] = RequestError(
+                        code="replay_error",
+                        message="plain request received an allowed-token ordinal",
+                    )
+                    recovered[request_id] = []
+                continue
+            replayed_request_ids.add(request_id)
+            if len(codes) != len(raw_tokens):
+                errors[request_id] = RequestError(
+                    code="replay_error",
+                    message="replay code and token counts differ",
+                )
+                recovered[request_id] = []
+                continue
+            tokens: list[int] = []
+            for raw_token_id, replay_code in zip(raw_tokens, codes):
+                if raw_token_id == -1 and replay_code >= 0 and tokens:
+                    continue
+                appended = False
+                try:
+                    token_id = self.structured_output_manager.replay_token(
+                        request, raw_token_id, replay_code
+                    )
+                    request.append_output_token_ids(token_id)
+                    appended = True
+                    if not self.structured_output_manager.accept_tokens(
+                        request, [token_id]
+                    ):
+                        raise ValueError(
+                            "request-local grammar rejected replayed token"
+                        )
+                except Exception as exc:
+                    if appended:
+                        request._output_token_ids.pop()
+                        request._all_token_ids.pop()
+                    lwd_logger.error(
+                        "[edge-replay] failed req=%s code=%d: %s",
+                        request_id,
+                        replay_code,
+                        exc,
+                    )
+                    errors[request_id] = RequestError(
+                        code="replay_error", message=str(exc)
+                    )
+                    break
+                tokens.append(token_id)
+            recovered[request_id] = tokens
+        return recovered, errors, replayed_request_ids
+
+    def _lwd_deliver_unembed(
+        self,
+        notify: LwdC2eNotify,
+        sampled_token_map: dict[str, list[int]],
+        *,
+        replay_errors: dict[str, RequestError] | None = None,
+        replayed_request_ids: set[str] | None = None,
     ) -> tuple[dict[int, list[EngineCoreOutput]], dict[int, set[str]]]:
         """Per-request delivery: row disposition goes through
         _lwd_row_disposition (zero-accepted live rows are skipped; ERROR
@@ -697,6 +779,9 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                     )
                     continue
             finish_reason = self._lwd_finish_code(notify, index)
+            replay_error = (replay_errors or {}).get(request_id)
+            if replay_error is not None:
+                finish_reason = FinishReason.ERROR
             finished_now = finish_reason is not None
             sampled_token_ids = list(sampled_token_map.get(request_id, []))
             accepted = accepts[index] if accepts else (1 if sampled_token_ids else 0)
@@ -740,7 +825,11 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             request = self.requests[request_id]
             client_index = getattr(request, "client_index", 0)
             if sampled_token_ids:
-                request.append_output_token_ids(sampled_token_ids)
+                if (
+                    replayed_request_ids is None
+                    or request_id not in replayed_request_ids
+                ):
+                    request.append_output_token_ids(sampled_token_ids)
                 if self.lwd_on_tokens is not None:
                     self.lwd_on_tokens(request)
             if finished_now and self.lwd_on_finish is not None:
@@ -756,6 +845,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                 # (both sides then idle: the edge gates every engine, the
                 # cloud has no work).
                 self._lwd_settle_request(request_id)
+                assert finish_reason is not None
                 self.finish_requests(
                     [request_id],
                     _LWD_FINISH_STATUS.get(
@@ -767,7 +857,8 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                     request_id,
                     sampled_token_ids,
                     finish_reason=finish_reason,
-                    error=self._lwd_c2e_request_error(notify, index, finish_reason),
+                    error=replay_error
+                    or self._lwd_c2e_request_error(notify, index, finish_reason),
                 )
             )
             if finished_now:

@@ -25,7 +25,7 @@ _LwdExtraMap: TypeAlias = dict[str, msgspec.Raw]
 LWD_NOT_FINISHED = -1
 """`LwdC2eNotify.finish_reasons` value of a request still running."""
 
-LWD_MIXED_STRUCTURED_OUTPUT_PROTOCOL = "mixed-grammar-handle-v1"
+LWD_MIXED_STRUCTURED_OUTPUT_PROTOCOL = "mixed-grammar-handle-v2"
 _LWD_MIXED_HANDLE_PATTERN = re.compile(r"\A(mgram|lgram)_([0-9a-f]{64})\Z")
 LwdMixedBackend: TypeAlias = Literal["xgrammar", "guidance"]
 

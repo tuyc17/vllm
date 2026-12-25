@@ -305,6 +305,69 @@ def test_edge_controller_sends_artifact_then_applies_matching_ready(tmp_path):
     assert request.structured_output_request.is_grammar_ready
 
 
+def test_edge_prepare_binds_the_replay_matcher_to_the_same_handle(tmp_path):
+    from vllm.v1.lwd_control.lwd_mixed.lwd_edge_mixed import LwdEdgeMixedGrammar
+
+    class ReplayRuntime:
+        def __init__(self):
+            self.grammar = object()
+            self.handle = None
+            self.closed = False
+
+        def compile(self, request, planned):
+            self.handle = planned.handle
+            return self.grammar
+
+        def close(self):
+            self.closed = True
+
+    replay = ReplayRuntime()
+    planner = _planner(tmp_path)
+    controller = LwdEdgeMixedGrammar(
+        planner=planner,
+        replay=replay,
+        cloud_params={LwdConnectionId(0, 0, 0): _cloud_params()},
+        send=lambda *args: True,
+    )
+    request = _remote_request("request-0")
+
+    planned = controller.prepare(request, LwdConnectionId(0, 0, 0))
+
+    structured = request.structured_output_request
+    assert structured is not None
+    assert structured.replay_grammar is replay.grammar
+    assert replay.handle == planned.handle
+    controller.close()
+    assert replay.closed
+    assert planner.factory.closed
+
+
+def test_edge_prepare_fails_before_upload_without_a_replay_matcher(tmp_path):
+    from vllm.v1.lwd_control.lwd_mixed.lwd_edge_mixed import LwdEdgeMixedGrammar
+    from vllm.v1.lwd_control.lwd_mixed.lwd_trusted_planner import LwdMixedGrammarError
+
+    class BrokenReplay:
+        def compile(self, request, planned):
+            raise RuntimeError("matcher import failed")
+
+        def close(self):
+            pass
+
+    controller = LwdEdgeMixedGrammar(
+        planner=_planner(tmp_path),
+        replay=BrokenReplay(),
+        cloud_params={LwdConnectionId(0, 0, 0): _cloud_params()},
+        send=lambda *args: True,
+    )
+
+    with pytest.raises(LwdMixedGrammarError) as error:
+        controller.prepare(_remote_request("request-0"), LwdConnectionId(0, 0, 0))
+
+    assert error.value.error_code == "replay_compile_error"
+    assert "matcher import failed" in str(error.value)
+    assert not controller.pending
+
+
 def test_edge_controller_lock_error_updates_only_the_cloud_dp(tmp_path):
     from vllm.v1.lwd_control.lwd_mixed.lwd_edge_mixed import (
         LwdEdgeMixedGrammar,
@@ -417,16 +480,29 @@ def test_edge_controller_close_releases_trusted_compiler(tmp_path):
     assert planner.factory.closed
 
 
-def _cloud_params(*, locked: str = "", profile: str = "profile-0"):
+def _cloud_params(
+    *,
+    locked: str = "",
+    profile: str = "profile-0",
+    protocol: str = "mixed-grammar-handle-v2",
+):
     return LwdCloudParamsNotify(
         max_num_batched_tokens=8192,
         max_num_seqs=16,
         num_speculative_tokens=0,
-        structured_output_protocol="mixed-grammar-handle-v1",
+        structured_output_protocol=protocol,
         structured_output_locked_backend=locked,
         mixed_profile_id=profile,
         grammar_profile_sha256="profile-digest-0",
     )
+
+
+def test_signed_replay_requires_protocol_v2(tmp_path):
+    planner = _planner(tmp_path)
+
+    with pytest.raises(ValueError, match="mixed grammar"):
+        planner.validate_cloud(_cloud_params(protocol="mixed-grammar-handle-v1"))
+    planner.validate_cloud(_cloud_params(protocol="mixed-grammar-handle-v2"))
 
 
 def _planner(

@@ -7,8 +7,9 @@
 
 边持有原始 prompt、原生 tokenizer 和混合词表的可信映射，负责请求级 grammar
 编译；云只接收 embeddings 和序列化 grammar，不知道原始 prompt。云使用魔改的
-xgrammar 或 LLGuidance 后端对混合 token id 施加 mask，边继续按现有 DOWN/token id
-协议重放云的采样结果。UP/DOWN 数据面和 token id 交换方式不变。
+xgrammar 或 LLGuidance 后端对混合 token id 施加 mask，边通过现有 DOWN 的 hidden
+states 和有符号重放编码恢复云选中的 token。普通请求仍传 raw-logits rank；受约束位置
+传合法 token 集合内的序号。生产链路不传 token id，UP/DOWN 数据面消息类型不变。
 
 实现覆盖 `lwd_cluster`、`edge_share`、静态/动态成员、有/无网关以及 runner V1/V2。
 默认关闭；关闭时沿用原生模型、tokenizer、词表和 structured outputs 流程。
@@ -32,7 +33,7 @@ grammar profile。LWD 使用的目录布局为：
 | 原始模型 tokenizer | `model_config.tokenizer` 指向原目录 | 不需要原始文本 tokenizer | 边处理 prompt 和编译请求 |
 | `runtime/mixed_tokenizer.json` | 经 `mixed_asset_dir` 加载 | 包含在云 deployment 内 | 混合 token 运行时元数据 |
 | `trusted/byte_permutation.json` | 仅边加载 | 不下发到云 | 将可信约束编译为混合词表产物 |
-| `tokenizer/` deployment | 用于校验 profile | `model_config.tokenizer` 直接指向该目录 | 云构造 `MixedVllmTokenizer` 和后端 |
+| `tokenizer/` deployment | 校验 profile，并构造请求级 replay matcher | `model_config.tokenizer` 直接指向该目录 | 两端从同一 handle 构造确定性的 grammar 状态 |
 | 请求级 `mgram_*`/`lgram_*` | 边按需编译 | 经控制面接收、按内容寻址缓存 | 云反序列化并执行 grammar |
 
 两端启动时都校验 deployment manifest、`grammar_profile.json` 的摘要及 profile id。
@@ -145,7 +146,7 @@ engine-thread sender；不新增处理线程。
 | 消息/字段 | 方向 | 内容 | 必要性 |
 | --- | --- | --- | --- |
 | `LwdLinkHello/LwdLinkAccept.mixed_structured_output` | 双向握手 | 布尔能力 | 建链时拒绝边开云关 |
-| `LwdCloudParamsNotify.structured_output_protocol` | 云→边 | `mixed-grammar-handle-v1` | 请求格式能力协商 |
+| `LwdCloudParamsNotify.structured_output_protocol` | 云→边 | `mixed-grammar-handle-v2` | 请求格式和有符号重放编码能力协商 |
 | `structured_output_locked_backend` | 云→边 | 注册快照或 auto 首次锁后的 DP 锁 | 边请求级跟随后端 |
 | `structured_output_lock_update` | 云→边 | 默认 false；仅锁补发为 true | 区分锁更新与重连，避免清空在途上传 |
 | `mixed_profile_id` | 云→边 | deployment profile id | 防止不同混合词表混用 |
@@ -186,6 +187,7 @@ sequenceDiagram
     E->>G: Existing activation/probe, if gateway enabled
     G-->>E: Existing cloud_id + engine_index
     E->>E: Validate/filter route; compile trusted grammar to handle + bytes
+    E->>E: Compile and bind a request-local replay matcher from the same handle
     alt Artifact is not known on this connection
         loop Bounded, fair chunk pump with sender backpressure
             E->>C: LwdGrammarChunkNotify
@@ -205,7 +207,10 @@ sequenceDiagram
         E->>C: Existing RangeNotify + embedding UP traffic
         loop Cloud decode and edge replay
             C->>B: Fill grammar mask without modifying rank raw logits
-            C-->>E: Existing DOWN token ids / C2E metadata
+            C->>C: Encode raw rank for full rows or signed allowed-set ordinal
+            C-->>E: Existing DOWN hidden states / C2E replay codes
+            E->>B: Recreate the request-local mask and advance accepted tokens
+            E->>E: Resolve the allowed-set ordinal without transmitting token ids
         end
     end
 ```
@@ -250,9 +255,12 @@ RequestNotify 到达后按连接和请求 pin artifact，重建只含
 请求，其他请求使用完整 mask。超时、abort、请求结束都会取消本地 Future/晚到结果并
 释放云 pin；晚到或 nonce 不匹配的 ready/error 不再改变请求状态。
 
-通用 V2 和 Ascend V2 的结构化 step 在 mask 前复制 raw logits，使原位 bitmask 不污染
-rank/logits 重放；普通 step 不增加这次复制。Ascend 不另建共享后端锁，直接复用主线
-manager 的 per-DP 状态。
+V1 使用 `apply_grammar_bitmask()` 返回的、已经与 logits 行对齐的 bitmask；Ascend V1 在 CPU
+应用 mask，DOWN 汇总入口再将它移到 logits 所在设备。通用 V2 使用
+`StructuredOutputsWorker` 中本步实际应用的 compact device bitmask，并按
+`mask_stride` 映射 speculative 位置。通用 V2 和 Ascend V2 的结构化 step 在 mask 前复制
+raw logits，使原位 bitmask 不污染 raw-rank 重放；普通 step 不增加这次复制。Ascend 不另建
+共享后端锁，直接复用主线 manager 的 per-DP 状态。
 
 ## 9. 缓存、失败与版本边界
 
@@ -278,8 +286,8 @@ planner 拒绝也进入同一请求级错误输出。上述错误只清理对应
 
 边云一致性的必要条件是：相同混合 profile 和 grammar 字节、与 handle 一致的后端、
 相同 EOS/stop 和 reasoning 状态、相同调度/rollback 语义，以及不被 mask 修改的原始
-logits。边只重放云选出的 token id，因此 grammar 在云侧执行；边不另跑一次可能产生
-不同状态的 grammar 采样。
+logits。grammar 只在云侧约束采样；边侧 matcher 只重建合法集合并同步已接受 token，
+不进行第二次采样。
 
 黄区已在 `8e2e48a635`、无 shim 条件下验证 B1-B9 修复：xgrammar/guidance 的 c1-c7、
 两种后端流式、同 schema 冷启动并发、同机/跨机多边复用 artifact、锁隔离以及 xgrammar
@@ -288,10 +296,9 @@ TCP、`lwd_cluster` 动态成员场景，不能外推到其他数据面或多 DP
 
 Windows CPU 单元测试覆盖配置、握手、消息编解码、显式后端注册可见、auto 首次锁的多 peer
 单次补发、锁更新与在途上传并存、DP 锁、两种 artifact 摘要校验、同 schema 并发冷上传的
-请求级隔离、编译/上传、ready/error、路由失败原因、生命周期和 raw logits 隔离；当前 LWD
-mixed grammar 测试为 40 项。另验证了 legacy/现代 AST 的 guidance `structural_tag` 序列化、
-早期装配失败保留原始异常，以及编译 worker 的结果/异常回传、跨编译进程复用、可信上下文
-复用、阻塞进程终止、后续恢复、shutdown 回收和热缓存不经过 worker。
+请求级隔离、编译/上传、ready/error、路由失败原因和生命周期。另有 legacy/现代 AST 的
+guidance `structural_tag` 序列化、早期装配失败保留原始异常，以及编译 worker 的进程复用、
+超时终止、后续恢复和 shutdown 回收测试。
 
 ### B10-B12 本轮结论
 
@@ -302,22 +309,44 @@ mixed grammar 测试为 40 项。另验证了 legacy/现代 AST 的 guidance `st
   合法自由前缀、required 下无 trigger 拒绝、optional 下无 trigger 接受、错误 schema 和错误
   闭合拒绝。黄区原有 optional payload 仍需复验模型行为，但不能把“没有触发”直接判为后端
   错误。
-- **B12 尚未定位真机根因。** `bind_native()` 已有 `verify_native_trie()` 逐 ID 比较原生与
-  置换后的混合 token bytes，无需重复增加一份全量校验。新增 toy 回归完整经过 artifact
-  binding、`prepare_grammar()`、lgram 导出/导入和 deployed matcher；含 ASCII `en` 与西里尔
-  `ен` 的非恒等字节置换词表中，消费 `g` 后原生/混合逐 ID mask 一致，两个非法后缀均被
-  mask 和实际消费拒绝，16 个 matcher 并发重复取 mask 也一致。该结果没有复现 Qwen3.6 的
-  `gен`，不能据此宣称 B12 已修，也不能仅凭 xgrammar 对照通过就断定是 lgram 制品错误。
-  黄区复验需在同一 prepared choice matcher 消费 `[70]` 后采集 5092 的 mask bit、
-  `validate_tokens([5092])`、allowed IDs、`compute_ff_tokens()` 及对应 forced bytes；若
-  matcher 拒绝而运行时仍采样 5092，应继续定位云侧 bitmask、调度和边侧重放。
-  新一轮两个后端都出现合法前缀后接任意 token，且云调度器会校验实际采样 token、边调度器直接
-  交付 rank 重放结果，因此必须区分云采样与边重放。复现时设置 `VLLM_LWD_LOG_LEVEL=debug`，
-  用 `[LWD][replay-trace]` 的 `request_id + down_seqno` 对齐云侧实际采样 token、rank 与边侧
-  重放 token；若两者不同，继续查边云 logits/rank 一致性，若云 token 本身非法，再查该 token 的
-  bitmask 和 `accept_tokens()`。DEBUG 关闭时不构造这些诊断数据。
+- **B12 根因已定位，离散重放已实现，真机修复效果待复验。** 黄区 trace 证明云侧 sampled
+  token 合法、边侧 replayed token 不同，而两侧 raw rank 相同。失败点多位于 248320 词表的
+  20 万名以后：边云分别执行 LM head 时，深尾部相近 logit 的浮点排序可能交换，边侧按同一
+  raw rank 便取到另一个 token。这解释了 `gен`、合法前缀后接任意文本，以及问题与后端无关。
 
-本轮 Rust 回归覆盖 parser 的 B10/B11 两项测试和 scheme3 `stage3` 六项测试；真实 Qwen3.6
-两种后端输出、两个原始 structural payload、6 并发 choice/JSON 和长稳仍需黄区无 shim 复验。
-冷 artifact 网络耗时，以及 Ascend 910B/C 的 V1/V2、RDMA/`uct`、多 DP、prefix、abort 和
-混合负载同样未完成验证。
+### 有符号合法集合序号协议
+
+复用 `LwdC2eNotify.top_id_ths` 的 int32 元素，不新增 DOWN tensor 或 token id 字段：
+
+- 非负数保持原义，是选中 token 在未 mask logits 中按“logit 降序、token id 升序”的 raw
+  rank。普通请求、thinking 自由生成段和真正的 full-mask 行继续使用该模式。
+- 负数编码 `-ordinal-1`。`ordinal` 是选中 token 在当前 grammar 允许集合中的下标，集合按
+  token id 升序。比如允许集合为 `[68, 70, 77, 265]`，云选中 `77`，其 ordinal 为 2，线上
+  编码为 -3；边从本地同一 mask 得到该集合并恢复 `allowed[2] == 77`。该结果不依赖边云
+  浮点 logit 或排序是否一致。
+- rejected speculative slot (`selected_id == -1`) 仍发送 raw rank 0，不推进 matcher。
+- full mask 必须走 raw rank；带 implicit reasoning-end 屏蔽的 mask 不是 full mask，必须走
+  ordinal。云发现选中 token 不在允许集合时发送 `INT32_MIN`，边将其作为明确错误处理。
+
+边在 planner 编译成功后，立即从同一 `mgram_*`/`lgram_*` handle 创建请求级 replay
+matcher；创建失败则在上传前拒绝请求。每个 DOWN token 先由当前 matcher 生成单行 mask，
+再解 raw rank 或 ordinal，随后经原生 `accept_tokens()` 同步 grammar 和 reasoning 状态。
+worker 对负编码只返回占位值，不允许它成为 Python 负索引；scheduler 在交付前完成恢复。
+
+非法编码、ordinal 越界、raw/full 模式冲突、缺 matcher 或本地 grammar 拒绝都会让当前请求
+以 `FinishReason.ERROR` 和 `replay_error` 结束，保留已经验证的合法前缀，不交付占位 token，
+也不影响同 batch 的其他请求。finish、abort、远端编译失败和 stale generation 清理都会关闭
+对应 matcher。
+
+协议升级为 `mixed-grammar-handle-v2`。旧边只接受 v1，不能与新云组成 mixed 连接，避免把
+负编码误解为负索引；两端需要一起升级。功能关闭时不进入该协议，原生 raw-rank 路径不变。
+
+确定性 CPU 回归覆盖序号编解码、深尾部 logit 交换、full mask、非法选中、rejected slot、
+V1/V2 行映射、普通/约束混合 batch、连续 matcher 推进、thinking 状态转换、非法编码的请求级
+失败、stale nonce 和 matcher 生命周期。它们不能证明真实 artifact 加载、NPU bitmask 对齐或
+端到端一致性。
+
+黄区需在无 shim 的 Ascend 910B/C 上对 xgrammar/guidance × V1/V2 分别执行 choice 顺序与
+并发各 300 次，断言输出全部合规，并用 `[LWD][replay-trace]` 按 `request_id + down_seqno`
+验证云 sampled 与边 replayed 逐 token 相等；再复验 thinking、required structural_tag、冷启动、
+多边和长稳。RDMA/`uct`、多 DP、prefix、abort 与冷 artifact 网络耗时也需目标环境验证。
