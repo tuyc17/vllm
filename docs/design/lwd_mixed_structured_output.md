@@ -146,7 +146,7 @@ engine-thread sender；不新增处理线程。
 | 消息/字段 | 方向 | 内容 | 必要性 |
 | --- | --- | --- | --- |
 | `LwdLinkHello/LwdLinkAccept.mixed_structured_output` | 双向握手 | 布尔能力 | 建链时拒绝边开云关 |
-| `LwdCloudParamsNotify.structured_output_protocol` | 云→边 | `mixed-grammar-handle-v2` | 请求格式和有符号重放编码能力协商 |
+| `LwdCloudParamsNotify.structured_output_protocol` | 云→边 | `mixed-grammar-handle-v1` | 请求格式和有符号重放编码能力协商 |
 | `structured_output_locked_backend` | 云→边 | 注册快照或 auto 首次锁后的 DP 锁 | 边请求级跟随后端 |
 | `structured_output_lock_update` | 云→边 | 默认 false；仅锁补发为 true | 区分锁更新与重连，避免清空在途上传 |
 | `mixed_profile_id` | 云→边 | deployment profile id | 防止不同混合词表混用 |
@@ -338,8 +338,8 @@ worker 对负编码只返回占位值，不允许它成为 Python 负索引；sc
 也不影响同 batch 的其他请求。finish、abort、远端编译失败和 stale generation 清理都会关闭
 对应 matcher。
 
-协议升级为 `mixed-grammar-handle-v2`。旧边只接受 v1，不能与新云组成 mixed 连接，避免把
-负编码误解为负索引；两端需要一起升级。功能关闭时不进入该协议，原生 raw-rank 路径不变。
+调试阶段协议保持 `mixed-grammar-handle-v1`，有符号重放编码属于当前调试协议的一部分。
+功能关闭时不进入该协议，原生 raw-rank 路径不变。
 
 确定性 CPU 回归覆盖序号编解码、深尾部 logit 交换、full mask、非法选中、rejected slot、
 V1/V2 行映射、普通/约束混合 batch、连续 matcher 推进、thinking 状态转换、非法编码的请求级

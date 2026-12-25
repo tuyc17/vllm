@@ -480,29 +480,16 @@ def test_edge_controller_close_releases_trusted_compiler(tmp_path):
     assert planner.factory.closed
 
 
-def _cloud_params(
-    *,
-    locked: str = "",
-    profile: str = "profile-0",
-    protocol: str = "mixed-grammar-handle-v2",
-):
+def _cloud_params(*, locked: str = "", profile: str = "profile-0"):
     return LwdCloudParamsNotify(
         max_num_batched_tokens=8192,
         max_num_seqs=16,
         num_speculative_tokens=0,
-        structured_output_protocol=protocol,
+        structured_output_protocol="mixed-grammar-handle-v1",
         structured_output_locked_backend=locked,
         mixed_profile_id=profile,
         grammar_profile_sha256="profile-digest-0",
     )
-
-
-def test_signed_replay_requires_protocol_v2(tmp_path):
-    planner = _planner(tmp_path)
-
-    with pytest.raises(ValueError, match="mixed grammar"):
-        planner.validate_cloud(_cloud_params(protocol="mixed-grammar-handle-v1"))
-    planner.validate_cloud(_cloud_params(protocol="mixed-grammar-handle-v2"))
 
 
 def _planner(
