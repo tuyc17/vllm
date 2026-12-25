@@ -14,6 +14,7 @@ the arrived-row high watermark is retained for readmission.
 from __future__ import annotations
 
 import itertools
+import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -592,6 +593,16 @@ class LwdCloudScheduler(LwdBaseScheduler):
     ) -> None:
         meta = self._lwd_carrier_to_meta(carrier)
         meta.num_accepted_tokens = [committed.get(rid, 0) for rid in meta.req_ids]
+        if lwd_logger.isEnabledFor(logging.DEBUG):
+            sampled = LwdControlDiag.step_token_ids(engine_core_outputs)
+            lwd_logger.debug(
+                "[LWD][replay-trace] cloud down_seqno=%d request_ids=%s "
+                "sampled=%s ranks=%s",
+                meta.down_seqno,
+                meta.req_ids,
+                [sampled.get(request_id, []) for request_id in meta.req_ids],
+                meta.top_id_ths,
+            )
         LwdControlDiag.cloud_step(self, meta, engine_core_outputs)
         finish_reasons = self._lwd_c2e_finish_reasons(meta.req_ids, engine_core_outputs)
         LwdControlDiag.trace_cloud_c2e_rows(

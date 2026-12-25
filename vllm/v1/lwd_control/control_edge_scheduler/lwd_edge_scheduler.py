@@ -23,6 +23,7 @@ single-cloud behaviour.
 from __future__ import annotations
 
 import copy
+import logging
 from collections import deque
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -615,6 +616,15 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                 if req_ids
                 else {}
             )
+            if lwd_logger.isEnabledFor(logging.DEBUG):
+                lwd_logger.debug(
+                    "[LWD][replay-trace] edge down_seqno=%d request_ids=%s "
+                    "replayed=%s ranks=%s",
+                    notify.down_seqno,
+                    notify.req_ids,
+                    [sampled.get(request_id, []) for request_id in notify.req_ids],
+                    notify.top_id_ths,
+                )
             outputs, finished = self._lwd_deliver_unembed(notify, sampled)
         # EMBED batches have no local accounting: progress was advanced
         # optimistically during scheduling.

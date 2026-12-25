@@ -312,11 +312,10 @@ mixed grammar 测试为 40 项。另验证了 legacy/现代 AST 的 guidance `st
   `validate_tokens([5092])`、allowed IDs、`compute_ff_tokens()` 及对应 forced bytes；若
   matcher 拒绝而运行时仍采样 5092，应继续定位云侧 bitmask、调度和边侧重放。
   新一轮两个后端都出现合法前缀后接任意 token，且云调度器会校验实际采样 token、边调度器直接
-  交付 rank 重放结果，因此必须区分云采样与边重放。只在云侧设置既有诊断开关
-  `VLLM_ASCEND_LWD_EDGE_SKIP_SAMPLE=1` 后，云通过既有 C2E `token_ids` 携带实际采样结果；
-  边仍完成 DOWN receive，但跳过 lm_head/rank 重放并交付这些 token。对同一 B12 payload 做
-  开关对照：若直传后错误消失，继续查边云 logits/rank 一致性；若云 token 本身非法，再查
-  bitmask 和 `accept_tokens()`。该开关仅用于诊断，不改变默认协议或生产路径。
+  交付 rank 重放结果，因此必须区分云采样与边重放。复现时设置 `VLLM_LWD_LOG_LEVEL=debug`，
+  用 `[LWD][replay-trace]` 的 `request_id + down_seqno` 对齐云侧实际采样 token、rank 与边侧
+  重放 token；若两者不同，继续查边云 logits/rank 一致性，若云 token 本身非法，再查该 token 的
+  bitmask 和 `accept_tokens()`。DEBUG 关闭时不构造这些诊断数据。
 
 本轮 Rust 回归覆盖 parser 的 B10/B11 两项测试和 scheme3 `stage3` 六项测试；真实 Qwen3.6
 两种后端输出、两个原始 structural payload、6 并发 choice/JSON 和长稳仍需黄区无 shim 复验。
