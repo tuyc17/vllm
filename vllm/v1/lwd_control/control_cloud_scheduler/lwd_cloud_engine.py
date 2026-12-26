@@ -393,11 +393,15 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self._lwd_mixed = LwdCloudMixedGrammar.from_config(
                 self.vllm_config, self.structured_output_manager
             )
-        # Scheduling limits are checked by the edge.
+        # Scheduling limits are checked by the edge. The coordinator address
+        # lets the edge
+        # trigger the first DP wave; its published host may not be routable
+        # from the edge, so it is rewritten to this DP's topology address.
         self._lwd_cloud_params = LwdCloudParamsNotify(
             max_num_batched_tokens=sched_config.max_num_batched_tokens,
             max_num_seqs=sched_config.max_num_seqs,
             num_speculative_tokens=lwd_spec_factor(self.vllm_config) - 1,
+            dp_coordinator_addr=self._lwd_dp_coordinator_addr(),
             prefix_caching=self._lwd_prefix_enabled,
             hash_block_size=self._lwd_hash_block_size,
             prefix_alignment_tokens=self._lwd_prefix_state.alignment_tokens,
@@ -473,6 +477,18 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         # The liveness epoch / scramble generation `self._lwd_boot_id` was
         # drawn in __init__ before this plane was built, so every accept and
         # heartbeat already carries it.
+
+    def _lwd_dp_coordinator_addr(self) -> str:
+        """Routable coordinator stats endpoint, or empty without one."""
+        address = getattr(self, "frontend_stats_publish_address", None)
+        if not self.has_coordinator or not address:
+            return ""
+        if not str(address).startswith("tcp://"):
+            return ""
+        _, _, port = str(address).rpartition(":")
+        dp_rank = self.vllm_config.parallel_config.data_parallel_index
+        local = self.lwd_config.instance.dp[dp_rank]
+        return f"tcp://{local.addr}:{port}"
 
     def _lwd_decode(self, payload: bytes) -> tuple[LwdMessage, LwdExtra]:
         return lwd_decode_edge_to_cloud(payload)

@@ -45,6 +45,9 @@ from vllm.v1.engine import (
     EngineCoreRequestType,
     FinishReason,
 )
+from vllm.v1.lwd_control.control_edge_scheduler.lwd_coord_client import (
+    LwdCoordClient,
+)
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_executor_proxy import (
     LwdEdgeExecutorProxy,
 )
@@ -74,6 +77,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_control_plane import (
     LwdEdgeControlPlane,
     LwdPeerNotRegisteredError,
 )
+from vllm.v1.lwd_control.lwd_comm.lwd_control_plane_factory import lwd_ctrl_tos
 from vllm.v1.lwd_control.lwd_comm.lwd_data_plane_hooks import (
     notify_data_plane_added,
 )
@@ -374,6 +378,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # wait below is exactly that arrival), and the params handler
         # adopts into these — same reason the liveness accounts live here.
         self._lwd_clouds: dict[LwdConnectionId, LwdPeer] = {}
+        self._lwd_coord_clients: dict[LwdConnectionId, LwdCoordClient] = {}
         plane = self._lwd_start_control_plane(generation=self._lwd_session_id)
         assert isinstance(plane, LwdEdgeControlPlane)
         plan_mode = self.lwd_config.topology.is_static_edge_share_plan
@@ -1188,8 +1193,9 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self, connection: LwdConnectionId, peer: LwdPeer, params: LwdCloudParamsNotify
     ) -> None:
         """Register one accepted cloud with the runtime engine state:
-        validated scheduling limits, prefix hash sizes, the sendable peer,
-        and a liveness account seed.
+        validated scheduling limits, the coordinator client when the cloud
+        runs one, prefix hash sizes, the sendable peer, and a liveness
+        account seed.
 
         Init adopts the accepted subset this way; a cloud that starts
         later is adopted on the control-plane IO thread when its
@@ -1200,6 +1206,11 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self._lwd_check_cloud_params(connection, params)
         self._lwd_clouds[connection] = peer
         self._lwd_heartbeat.note_adopted(connection)
+        if params.dp_coordinator_addr:
+            tos = lwd_ctrl_tos(self.lwd_config)
+            self._lwd_coord_clients[connection] = LwdCoordClient(
+                connection.dp_idx, params.dp_coordinator_addr, tos
+            )
         if params.prefix_hash_block_size > 0:
             self._lwd_probe_manager._hash_sizes[
                 (connection.cloud_id, connection.dp_idx)

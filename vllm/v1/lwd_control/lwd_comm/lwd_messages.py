@@ -253,6 +253,10 @@ class LwdCloudParamsNotify(  # type: ignore[call-arg]
     max_num_batched_tokens: int
     max_num_seqs: int
     num_speculative_tokens: int
+    dp_coordinator_addr: str = ""
+    """Frontend stats endpoint of this DP rank's coordinator, for the edge to
+    trigger the first DP wave; empty when the cloud runs no coordinator
+    (single DP or non-MoE engines)."""
     prefix_caching: bool = False
     hash_block_size: int = 0
     prefix_alignment_tokens: int = 0
