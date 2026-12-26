@@ -171,7 +171,6 @@ async def test_completion_passes_api_key_header_to_engine():
     assert api_keys == ["request-key"]
 
 
-
 def _build_renderer(model_config: MockModelConfig):
     return HfRenderer(
         MockVllmConfig(model_config, parallel_config=MockParallelConfig()),
